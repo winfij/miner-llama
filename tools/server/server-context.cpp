@@ -3248,7 +3248,17 @@ private:
 
         slot.prompt_save(*prompt_cache);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task))) {
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task));
+        // #43: load() fails only when a found state does not go back in, e.g. no room in the unified KV pool for it
+        // (the 11-12 "failed to find N available cells"); one retry after an idle slot moves to the prompt cache.
+        // This slot is cleared first (its own state was saved above), so try_clear_idle_slots() picks another one.
+        if (!loaded && params_base.kv_unified) {
+            slot.prompt_clear();
+            if (try_clear_idle_slots()) {
+                loaded = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task));
+            }
+        }
+        if (!loaded) {
             slot.prompt_clear();
         }
 
@@ -3269,21 +3279,32 @@ private:
             return res;
         }
 
+        // #43: the least recently used idle slot goes first, and into the prompt cache before it is cleared, so its
+        // conversation comes back from host RAM instead of being read again. With --no-cache-idle-slots an idle slot
+        // stays resident until this point, so the save happens only when the space is needed.
+        server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
-
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
-
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+            if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
+                victim = &slot;
             }
+        }
+
+        if (victim != nullptr) {
+            const int64_t t_start = ggml_time_us();
+            const bool saved = prompt_cache && victim->prompt_save(*prompt_cache);
+            if (saved) {
+                prompt_cache->update();
+            }
+            SRV_WRN("evicting slot %d with %zu tokens to make room (%s, %.1f ms)\n", victim->id,
+                    victim->prompt.tokens.size(), saved ? "saved to the prompt cache" : "not saved",
+                    (ggml_time_us() - t_start) / 1000.0);
+
+            victim->prompt_clear();
+
+            res = true; // clear slots one by one
         }
 
         return res;

@@ -418,6 +418,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // #43: a slot requested by id that is empty (e.g. evicted to the prompt cache) looks in the cache too; the
+    // similarity pass above skips empty slots, which left f_keep at 0/0 and update_cache false (measured 2026-11-21:
+    // an evicted 50k conversation was read again instead of restored)
+    if (ret != nullptr && ret->prompt->tokens.empty()) {
+        update_cache = true;
+    }
+
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
         const auto free_slots = get_free_slot_infos(slots, 1, -1);
