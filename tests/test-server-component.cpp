@@ -521,6 +521,12 @@ static void test_server_prompt_cache_hold(testing & t) {
         // a save that fits beside the held entry is still taken
         t.assert_true("tokens: alloc C fits", tc.alloc(make_prompt(400), 1000, 0) != nullptr);
 
+        // update() pops B (8 + 8 + 8 > 20), never the held A or the new C
+        tc.update();
+        t.assert_equal("tokens: update, A still held", (size_t) 1, tc.held.size());
+        t.assert_equal("tokens: update, only C left in states", (size_t) 1, tc.states.size());
+        t.assert_true("tokens: update, C in states", !tc.states.empty() && first_token(tc.states.front()) == 400);
+
         // a prompt fully contained in the held entry is not saved twice
         llama_tokens part;
         for (llama_token i = 0; i < 4; i++) {
@@ -529,6 +535,26 @@ static void test_server_prompt_cache_hold(testing & t) {
         server_prompt part_prompt;
         part_prompt.tokens = server_tokens(part, false);
         t.assert_true("held: contained prompt not saved again", tc.alloc(part_prompt, 1000, 0) == nullptr);
+    }
+
+    // a byte limit: the byte guard bounds held + new, and the token limit (n_ctx in production) must not refuse
+    // what fits in bytes; 500 bytes per token, so the byte limit allows only 20 tokens, as limit_tokens does
+    {
+        server_prompt_cache bc(0, 20);
+        bc.limit_size = 10000; // bytes
+        t.assert_true("bytes: alloc A", bc.alloc(make_prompt(100), 4000, 0) != nullptr);
+        t.assert_true("bytes: alloc B", bc.alloc(make_prompt(200), 4000, 0) != nullptr);
+        bc.hold(bc.states.begin());
+
+        // 8 held + 14 new > 20 tokens, but 4000 + 4000 <= 10000 bytes: accepted, B makes room
+        llama_tokens big;
+        for (llama_token i = 0; i < 14; i++) {
+            big.push_back(300 + i);
+        }
+        server_prompt big_prompt;
+        big_prompt.tokens = server_tokens(big, false);
+        t.assert_true("bytes: fits in bytes beside the held entry, accepted", bc.alloc(big_prompt, 4000, 0) != nullptr);
+        t.assert_equal("bytes: A still held", (size_t) 1, bc.held.size());
     }
 }
 
