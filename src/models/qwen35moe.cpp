@@ -703,7 +703,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     // the draft head over a shortlist (LLAMA_DRAFT_SHORTLIST, llama_set_head_shortlist), as qwen4exp has it
     if (cparams.head_short_on && cparams.head_short && n_outputs == 1 && cur->ne[1] == 1 && head_s == nullptr &&
             (!loras || loras->empty())) {
-        cur = llama_head_shortlist_logits(ctx0, *cparams.head_short, head_w, cur);
+        cur = llama_head_shortlist_logits(ctx0, *cparams.head_short, head_w, cur, cparams.head_short_n_plan);
     } else {
         cur = build_lora_mm(head_w, cur, head_s);
     }
