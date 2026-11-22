@@ -16570,6 +16570,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 10240, n, 5120, {1, 1}, {1, 1}));
             }
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 5120, n, 6144, {1, 1}, {1, 1}));
+            // GGML_CUDA_MMQ_PASCAL_TALL: Q6_K, the fifth tall-compiled type (K-quant mixes carry it)
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 5120, n, 5120, {1, 1}, {1, 1}));
+        }
+        // J-separating shapes (TODO #50, F2): dense at J=16 and J=64, experts (256, 8 used) at J=16 and J=64.
+        // J is the dense n, and ceil(n*8/256) for the experts: n=512 gives 16, n=2048 gives 64.
+        for (int64_t n : { 16, 64 }) {
+            for (ggml_type t : { GGML_TYPE_Q5_K, GGML_TYPE_Q4_K }) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
+            }
+        }
+        for (int64_t n : { 512, 2048 }) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
         }
         return test_cases;
     }
