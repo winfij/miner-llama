@@ -136,20 +136,19 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    // #47, token limit: update() pops from states only, so held + new tokens above its bound would pop the new entry
-    // itself after the copy (--cache-ram -1: limit_size 0, the bound is limit_tokens, n_ctx)
-    if (limit_tokens > 0 && !held.empty()) {
+    // #47, token limit, only without a byte limit (--cache-ram -1: limit_size 0, the bound is limit_tokens, n_ctx):
+    // update() pops from states only, so held + new tokens above it would pop the new entry itself after the copy.
+    // With a byte limit the guard above already bounds held + new, and the bytes are the real limit (update() raises
+    // the token bound to limit_size / size_per_token), so a token check here would only refuse what fits
+    if (limit_size == 0 && limit_tokens > 0 && !held.empty()) {
         size_t n_held = 0;
         for (const auto & state : held) {
             n_held += state.prompt.n_tokens();
         }
-        // the bound update() uses
-        const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
-        const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
-        if (n_held + prompt.n_tokens() > limit_tokens_cur) {
+        if (n_held + prompt.n_tokens() > limit_tokens) {
             SRV_WRN(" - prompt of %d tokens does not fit beside the held entry (%zu tokens, token limit %zu), skipping\n",
-                    (int) prompt.n_tokens(), n_held, limit_tokens_cur);
+                    (int) prompt.n_tokens(), n_held, limit_tokens);
             return nullptr;
         }
     }
