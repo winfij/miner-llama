@@ -3264,11 +3264,17 @@ private:
         // #43: load() fails only when a found state does not go back in, e.g. no room in the unified KV pool for it
         // (the 11-12 "failed to find N available cells"); one retry after an idle slot moves to the prompt cache.
         // This slot is cleared first (its own state was saved above), so try_clear_idle_slots() picks another one.
+        // #47: the failed load() holds the entry it found, so the victim's save cannot drop it (measured 2026-11-21 on
+        // a CPU repro: without the hold that save popped it and the turn read all 620 tokens again).
         if (!loaded && params_base.kv_unified) {
             slot.prompt_clear();
             if (try_clear_idle_slots()) {
                 loaded = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task));
             }
+        }
+        // an entry still held (not restored) goes back as the oldest one, also on the path without a retry
+        if (const size_t n_back = prompt_cache->unhold(); n_back > 0) {
+            SRV_WRN("%zu cached prompt(s) that did not go back in returned to the prompt cache\n", n_back);
         }
         if (!loaded) {
             slot.prompt_clear();
