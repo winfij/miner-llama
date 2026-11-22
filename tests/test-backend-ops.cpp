@@ -6578,6 +6578,76 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// TEST (2026-11-22, TODO #83, TBO_Q27V): the n-column product against its n single-column products on the same backend.
+// One graph: out = concat(mul_mat(a, b), concat(mul_mat(a, b[:, j]) for j)), (m, 2n): the first n columns are the
+// n-column product, the last n the n single-column products, each computed by the tested backend itself, so the backend's
+// own n=1 route is the reference for its n-column route (the CPU's copy of the graph is computed but its values are
+// not used). err() compares column j of the first half with column j of the second, bit for bit (memcmp), and returns the
+// largest |difference| (the smallest positive double when only the bits differ, as +0 against -0); max_nmse_err() is 0,
+// so one differing value fails the case, and the message shows that error.
+struct test_mul_mat_cols_same : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n; // columns, 2..4 (ggml_concat of n single-column products)
+    const int64_t k;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, m, n, k) + ",same=1";
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    // a holds the n-column product, then the n single-column products, m floats per column; b (the CPU) is not used
+    double err(const float * a, const float * b, size_t cnt) override {
+        GGML_UNUSED(b);
+        const size_t half = cnt/2;
+        if (memcmp(a, a + half, half*sizeof(float)) == 0) {
+            return 0.0;
+        }
+        double mx = std::numeric_limits<double>::min();
+        for (size_t i = 0; i < half; i++) {
+            if (memcmp(a + i, a + half + i, sizeof(float)) != 0) {
+                mx = std::max(mx, (double) std::fabs(a[i] - a[half + i]));
+            }
+        }
+        return mx;
+    }
+
+    test_mul_mat_cols_same(ggml_type type_a, int64_t m, int64_t n, int64_t k)
+        : type_a(type_a), m(m), n(n), k(k) {
+        GGML_ASSERT(n >= 2 && n <= 4);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+
+        ggml_tensor * full = ggml_mul_mat(ctx, a, b); // (m, n)
+
+        ggml_tensor * cols = nullptr;
+        for (int64_t j = 0; j < n; j++) {
+            ggml_tensor * bj = ggml_view_2d(ctx, b, k, 1, b->nb[1], j*b->nb[1]);
+            ggml_tensor * yj = ggml_mul_mat(ctx, a, bj); // (m, 1)
+            cols = cols ? ggml_concat(ctx, cols, yj, 1) : yj;
+        }
+
+        ggml_tensor * out = ggml_concat(ctx, full, cols, 1); // (m, 2n)
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -12606,10 +12676,42 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+// TEST (2026-11-22, TODO #83, TBO_Q27V): Qwen3.8-27B UD-Q4_K_M verify products (1-4 columns), the matvec route A/B.
+// Shapes: m = weight rows, k = row width, the eight of NOTES "Phase C" (evidence list, #83: K x rows 5120 x 6144 ...
+// 5120 x 248320). NOTES does not say which tensor has which type, so every type goes on every shape; the 248320-row
+// output head is Q6_K only.
+// identity: also the n=4 against 4 x n=1 check (test_mul_mat_cols_same), eval only.
+static void tbo_q27v_cases(std::vector<std::unique_ptr<test_case>> & test_cases, bool identity) {
+    const ggml_type types[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                                GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S };
+    const int64_t shapes[][2] = { // { m, k }
+        { 6144, 5120 }, { 10240, 5120 }, { 12288, 5120 }, { 1024, 5120 }, { 17408, 5120 }, { 248320, 5120 },
+        { 5120, 17408 }, { 5120, 6144 },
+    };
+    for (const auto & s : shapes) {
+        for (ggml_type t : types) {
+            if (s[0] == 248320 && t != GGML_TYPE_Q6_K) {
+                continue;
+            }
+            for (int64_t n : { 1, 2, 3, 4 }) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, s[0], n, s[1], {1, 1}, {1, 1}));
+            }
+            if (identity) {
+                test_cases.emplace_back(new test_mul_mat_cols_same(t, s[0], 4, s[1]));
+            }
+        }
+    }
+}
+
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    if (getenv("TBO_Q27V")) {
+        tbo_q27v_cases(test_cases, true);
+        return test_cases;
+    }
 
     // unary ops
     // TODO: add GGML_UNARY_OP_SOFTPLUS test that is sensitive to using `log1p(exp(x))` vs `log(exp(x) + 1)`
@@ -16571,6 +16673,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 5120, n, 6144, {1, 1}, {1, 1}));
         }
+        return test_cases;
+    }
+
+    if (getenv("TBO_Q27V")) {
+        tbo_q27v_cases(test_cases, false);
         return test_cases;
     }
 
