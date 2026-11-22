@@ -11010,6 +11010,31 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     }
 };
 
+// the mask of a unified KV cache with another sequence's cells resident: long -inf runs, one 32-aligned before any live
+// key, one with unaligned ends that move with the row, one before the tail (the Pascal decode kernel's
+// GGML_CUDA_FATTN_DEC_PASCAL_SKIP skips the 32-key slices inside them)
+struct test_flash_attn_ext_idle_seq : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",idle_runs=3";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * t = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(t));
+        for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+            const int64_t q = r % t->ne[1];
+            for (int64_t k = 0; k < t->ne[0]; ++k) {
+                const bool idle = k < 96 || (k >= 100 + 3*q && k < kv/2 + 5*q) || (k >= kv - 300 && k < kv - 41);
+                data[r*t->ne[0] + k] = ggml_fp32_to_fp16(idle ? -INFINITY : 0.125f*((7*k + q) % 17 - 8));
+            }
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -15813,6 +15838,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                                 type_KV, type_KV, {0, 2, 1, 3}));
             }
         }
+        for (int64_t kv : { 2048, 16384 }) {
+            for (int64_t nb : { 1, 4 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_idle_seq(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0,
+                                                                         GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+            }
+        }
+    }
+    // head 256 at GQA 6 on 4 KV heads (Qwen3.8-27B full attention) and GQA 2: with GGML_CUDA_FATTN_PASCAL_GQA=1 the Pascal
+    // tile kernel takes these at 2 heads x 8 tokens per block, and its decode kernel GQA 6 at 1-4 rows with 6 heads per
+    // block; odd batches leave a block's last token partial, nr3 = 2 checks the sequence index
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (int64_t kv : { 512, 4096 }) {
+            for (int64_t nb : { 1, 2, 3, 4, 9, 33, 128 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                type_KV, type_KV, {0, 2, 1, 3}));
+            }
+        }
+        for (int64_t nb : { 1, 33 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 2}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                            type_KV, type_KV, {0, 2, 1, 3}));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {2, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                            type_KV, type_KV, {0, 2, 1, 3}));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, nb, true, true, 0, 0, GGML_PREC_F32,
+                                                            type_KV, type_KV, {0, 2, 1, 3}));
+        }
+        for (int64_t nb : { 1, 4 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_idle_seq(256, 256, 4, {6, 1}, 2048, nb, true, false, 0, 0,
+                                                                     GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        }
+        // GQA 12: two 6-head decode blocks per KV head
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32,
+                                                        type_KV, type_KV, {0, 2, 1, 3}));
     }
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
@@ -17051,6 +17108,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
                                                                 type_KV, type_KV, {0, 2, 1, 3}, true, false, 2051));
             }
+        }
+    }
+
+    // head 256 at GQA 8 (Qwen3.6-35B) and GQA 6 (Qwen3.8-27B), Q8_0 cache: decode (1), MTP verify (4) and a prompt batch
+    // (128), the Pascal kernels (GGML_CUDA_FATTN_TILE_PASCAL_MIN=1, _DEC_PASCAL=4, _KDP=1, plus GGML_CUDA_FATTN_PASCAL_GQA=1
+    // at GQA 6) against the stock ones; and the idle-sequence mask at decode, GGML_CUDA_FATTN_DEC_PASCAL_SKIP=0/1
+    for (int nr2 : { 8, 6 }) {
+        for (int64_t nb : { 1, 4, 128 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, nr2 == 8 ? 2 : 4, {nr2, 1}, 16384, nb, true, false, 0, 0,
+                                                            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+        }
+        for (int64_t nb : { 1, 4 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_idle_seq(256, 256, nr2 == 8 ? 2 : 4, {nr2, 1}, 16384, nb, true, false, 0, 0,
+                                                                     GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
         }
     }
 
