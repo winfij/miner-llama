@@ -12680,7 +12680,8 @@ static const ggml_type other_types[] = {
 // Shapes: m = weight rows, k = row width, the eight of NOTES "Phase C" (evidence list, #83: K x rows 5120 x 6144 ...
 // 5120 x 248320). NOTES does not say which tensor has which type, so every type goes on every shape; the 248320-row
 // output head is Q6_K only.
-// identity: also the n=4 against 4 x n=1 check (test_mul_mat_cols_same), eval only.
+// identity: also the n=4 against 4 x n=1 check (test_mul_mat_cols_same), eval only. At k = 17408 (ffn_down, TODO #86)
+// also n = 2 and 3 for IQ4_XS, Q4_K and Q5_K, the products GGML_CUDA_MMVQ_PASCAL_DMT_KT=3 moves.
 static void tbo_q27v_cases(std::vector<std::unique_ptr<test_case>> & test_cases, bool identity) {
     const ggml_type types[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                                 GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S };
@@ -12697,6 +12698,10 @@ static void tbo_q27v_cases(std::vector<std::unique_ptr<test_case>> & test_cases,
                 test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, s[0], n, s[1], {1, 1}, {1, 1}));
             }
             if (identity) {
+                if (s[1] == 17408 && (t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K)) {
+                    test_cases.emplace_back(new test_mul_mat_cols_same(t, s[0], 2, s[1]));
+                    test_cases.emplace_back(new test_mul_mat_cols_same(t, s[0], 3, s[1]));
+                }
                 test_cases.emplace_back(new test_mul_mat_cols_same(t, s[0], 4, s[1]));
             }
         }
