@@ -103,13 +103,28 @@ struct server_prompt_cache_state {
     }
 };
 
+using server_prompt_cache_states = std::list<server_prompt_cache_state>;
+
+// an entry of the prompt cache: in states or in held, list == nullptr for none
+struct server_prompt_cache_pos {
+    server_prompt_cache_states * list = nullptr;
+    server_prompt_cache_states::iterator it;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
 
-    std::list<server_prompt_cache_state> states;
+    // oldest first: alloc() and update() make room by dropping the front
+    server_prompt_cache_states states;
+
+    // #47: the entry a failed load() found, out of reach of alloc() and update() while the caller makes room for a
+    // retry (as upstream #32450); load() searches it too, unhold() puts what is left back. size() and n_tokens() count
+    // it, so the limit holds while it waits (the rig host has 8 GB of RAM, a state can be ~2.5 GB): a save that fits
+    // only by dropping it is refused
+    server_prompt_cache_states held;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -128,7 +143,20 @@ struct server_prompt_cache {
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+    // false: a found state did not go back in; its entry is then held (or dropped, if its data is already gone)
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+
+    // the entry, in states or held, that serves tokens_new better than prompt does; lcp_best: its common prefix
+    server_prompt_cache_pos find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp_best);
+
+    // the entry's prompt moves to prompt, the entry goes
+    void take(server_prompt_cache_pos pos, server_prompt & prompt);
+
+    // moves an entry of states to held
+    void hold(server_prompt_cache_states::iterator it);
+
+    // the held entries go back to the front of states (the oldest position); returns how many
+    size_t unhold();
 
     void update();
 };

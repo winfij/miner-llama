@@ -104,6 +104,41 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
     }
 }
 
+// GGML_CUDA_MMQ_PASCAL_TALL (TODO #50): the tile height 128 instances on the Pascal dp4a path, one TU per type
+// (template-instances/mmq-instance-<t>-tall.cu, generate_cu_files.py). Each compiles mmq.cuh with
+// GGML_CUDA_MMQ_PASCAL_DP4A_I=128 and mul_mat_q_case / mul_mat_q_switch_J renamed with a _tall suffix: they are the
+// only non-static templates in mmq.cuh, and without the rename the linker would merge the 64 and 128 instantiations.
+template <ggml_type type, ggml_prec prec_src1>
+void mul_mat_q_case_tall(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
+
+extern template void mul_mat_q_case_tall<GGML_TYPE_Q4_K,   GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
+extern template void mul_mat_q_case_tall<GGML_TYPE_Q5_K,   GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
+extern template void mul_mat_q_case_tall<GGML_TYPE_Q6_K,   GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
+extern template void mul_mat_q_case_tall<GGML_TYPE_Q8_0,   GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
+extern template void mul_mat_q_case_tall<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
+
+static void ggml_cuda_mul_mat_q_switch_type_tall(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    switch (args.type_x) {
+        case GGML_TYPE_Q4_K:
+            mul_mat_q_case_tall<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q5_K:
+            mul_mat_q_case_tall<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q6_K:
+            mul_mat_q_case_tall<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q8_0:
+            mul_mat_q_case_tall<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            mul_mat_q_case_tall<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        default:
+            GGML_ABORT("fatal error: no tall MMQ instance for type %s", ggml_type_name(args.type_x));
+    }
+}
+
 // GGML_CUDA_MMQ_MOE_LEGACY=1: MUL_MAT_ID as before the MoE tile list (llama.cpp PR #31047), for measuring it inside one
 // build: the tile width chosen against all tokens instead of the tokens per expert, and ceil(tokens / tile width) tiles
 // for every expert, each from the expert's first column, the ones past its last column empty.
@@ -246,6 +281,183 @@ static int ggml_cuda_mmq_get_J_best(
         }
     }
     return J_best;
+}
+
+// GGML_CUDA_MMQ_PASCAL_TALL (TODO #50): which MMQ calls take the tile height 128 instance of their type. Read once.
+//   Unset or empty: off, nothing logged. "0": off. In both, mmq.cu never calls a tall entry point.
+//   "all": every tall-compiled type, both kinds, every J.
+//   Otherwise a comma list of TYPE[/mm|/id][@JLO[-JHI]], case-insensitive:
+//     TYPE a ggml_type_name with a tall build (q4_K, q5_K, q6_K, q8_0, iq4_xs);
+//     /mm dense MUL_MAT only, /id MUL_MAT_ID only, no suffix both;
+//     @J or @JLO-JHI only for tile widths J in that range (clamped to 8..128), no range every J.
+//   A repeated type takes the union of its kinds and the widest J range (smallest JLO, largest JHI).
+//   An unknown type, a type without a tall build or a malformed entry is warned about and dropped; the rest applies.
+//   Examples: "iq4_xs" (27B), "q8_0,q5_K/id" (35B).
+// When set, one warning-level line lists the parsed set (the server log shows warnings, not info lines).
+static const ggml_type ggml_cuda_mmq_pascal_tall_types[] = {
+    GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
+};
+
+struct ggml_cuda_mmq_pascal_tall_cfg {
+    bool all;
+    struct {
+        bool on;
+        bool mm;
+        bool id;
+        int  jlo, jhi;
+    } t[GGML_TYPE_COUNT];
+};
+
+// a non-empty decimal number, nothing else
+static bool ggml_cuda_mmq_pascal_tall_int(const std::string & s, int & v) {
+    if (s.empty() || s.size() > 6) {
+        return false;
+    }
+    for (const char ch : s) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    v = atoi(s.c_str());
+    return true;
+}
+
+static ggml_cuda_mmq_pascal_tall_cfg ggml_cuda_mmq_pascal_tall_parse(const char * env) {
+    ggml_cuda_mmq_pascal_tall_cfg c = {};
+    if (env == nullptr || env[0] == '\0') {
+        return c;
+    }
+
+    const auto set = [&c](const ggml_type type, const bool mm, const bool id, const int jlo, const int jhi) {
+        auto & e = c.t[type];
+        e.jlo = e.on ? std::min(e.jlo, jlo) : jlo;
+        e.jhi = e.on ? std::max(e.jhi, jhi) : jhi;
+        e.on  = true;
+        e.mm  = e.mm || mm;
+        e.id  = e.id || id;
+    };
+
+    std::string s;
+    for (const char * p = env; *p; ++p) {
+        if (!std::isspace((unsigned char) *p)) {
+            s += (char) std::tolower((unsigned char) *p);
+        }
+    }
+
+    if (s == "all") {
+        c.all = true;
+        for (const ggml_type type : ggml_cuda_mmq_pascal_tall_types) {
+            set(type, true, true, 8, 128);
+        }
+    } else if (s != "0") {
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t end = std::min(s.find(',', pos), s.size());
+            const std::string entry = s.substr(pos, end - pos);
+            pos = end + 1;
+            if (entry.empty()) {
+                continue;
+            }
+
+            std::string name = entry;
+            std::string range;
+            const size_t at = name.find('@');
+            if (at != std::string::npos) {
+                range = name.substr(at + 1);
+                name  = name.substr(0, at);
+            }
+            bool mm = true;
+            bool id = true;
+            const size_t slash = name.find('/');
+            if (slash != std::string::npos) {
+                const std::string kind = name.substr(slash + 1);
+                name = name.substr(0, slash);
+                if (kind == "mm") {
+                    id = false;
+                } else if (kind == "id") {
+                    mm = false;
+                } else {
+                    GGML_LOG_WARN("ggml_cuda_mmq_pascal_tall: GGML_CUDA_MMQ_PASCAL_TALL: entry '%s' dropped, kind '/%s' is not /mm or /id\n",
+                                  entry.c_str(), kind.c_str());
+                    continue;
+                }
+            }
+            int jlo = 8;
+            int jhi = 128;
+            if (at != std::string::npos) {
+                const size_t dash = range.find('-');
+                bool ok = ggml_cuda_mmq_pascal_tall_int(range.substr(0, dash), jlo);
+                if (dash == std::string::npos) {
+                    jhi = jlo;
+                } else {
+                    ok = ok && ggml_cuda_mmq_pascal_tall_int(range.substr(dash + 1), jhi);
+                }
+                jlo = std::min(std::max(jlo, 8), 128);
+                jhi = std::min(std::max(jhi, 8), 128);
+                if (!ok || jlo > jhi) {
+                    GGML_LOG_WARN("ggml_cuda_mmq_pascal_tall: GGML_CUDA_MMQ_PASCAL_TALL: entry '%s' dropped, J range '@%s' is not JLO or JLO-JHI with JLO <= JHI\n",
+                                  entry.c_str(), range.c_str());
+                    continue;
+                }
+            }
+            ggml_type type = GGML_TYPE_COUNT;
+            for (const ggml_type t : ggml_cuda_mmq_pascal_tall_types) {
+                std::string tn = ggml_type_name(t);
+                for (char & ch : tn) {
+                    ch = std::tolower(ch);
+                }
+                if (name == tn) {
+                    type = t;
+                }
+            }
+            if (type == GGML_TYPE_COUNT) {
+                GGML_LOG_WARN("ggml_cuda_mmq_pascal_tall: GGML_CUDA_MMQ_PASCAL_TALL: entry '%s' dropped, '%s' is unknown or has no tall build (q4_K, q5_K, q6_K, q8_0, iq4_xs, all)\n",
+                              entry.c_str(), name.c_str());
+                continue;
+            }
+            set(type, mm, id, jlo, jhi);
+        }
+    }
+
+    std::string parsed;
+    for (const ggml_type type : ggml_cuda_mmq_pascal_tall_types) {
+        const auto & e = c.t[type];
+        if (!e.on) {
+            continue;
+        }
+        parsed += (parsed.empty() ? "" : ",") + std::string(ggml_type_name(type)) + (e.mm && e.id ? "" : e.mm ? "/mm" : "/id") +
+            "@" + std::to_string(e.jlo) + "-" + std::to_string(e.jhi);
+    }
+    GGML_LOG_WARN("ggml_cuda_mmq_pascal_tall: GGML_CUDA_MMQ_PASCAL_TALL=%s: %s\n", env, parsed.empty() ? "off" : parsed.c_str());
+    return c;
+}
+
+// true: this call takes the tall (I = 128) instance of its type
+static bool ggml_cuda_mmq_pascal_tall(
+        const ggml_type type, const bool is_id, const int J_best, const bool fallback, const int cc, const size_t smpbo,
+        const ggml_prec prec_src1) {
+    static const ggml_cuda_mmq_pascal_tall_cfg cfg = ggml_cuda_mmq_pascal_tall_parse(getenv("GGML_CUDA_MMQ_PASCAL_TALL"));
+
+    // only tall-compiled types are ever on, so an unset or "0" env returns here
+    const auto & e = cfg.t[type];
+    if (!e.on || !(is_id ? e.id : e.mm) || J_best < e.jlo || J_best > e.jhi) {
+        return false;
+    }
+    // the host config path the tall TUs change: NVIDIA dp4a, below Volta (ggml_cuda_mmq_get_config in mmq.cuh)
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A ||
+            ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
+    if (prec_src1 != GGML_PREC_Q8) {
+        return false;
+    }
+    // J_best was chosen from the 64 table; the tall config at that J differs only in I, and must fit shared memory
+    ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1);
+    if (config.type == GGML_TYPE_COUNT) {
+        return false;
+    }
+    config.I = 128;
+    return mmq_get_nbytes_shared(config, cc) <= smpbo;
 }
 
 static void ggml_cuda_mul_mat_q_impl(
@@ -410,7 +622,11 @@ static void ggml_cuda_mul_mat_q_impl(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
-        ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        if (ggml_cuda_mmq_pascal_tall(src0->type, /*is_id =*/ false, J_best, fallback, cc, smpbo, prec_src1)) {
+            ggml_cuda_mul_mat_q_switch_type_tall(ctx, args, stream);
+        } else {
+            ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        }
         return;
     }
 
@@ -495,7 +711,11 @@ static void ggml_cuda_mul_mat_q_impl(
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
 
-    ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+    if (ggml_cuda_mmq_pascal_tall(src0->type, /*is_id =*/ true, J_best, fallback, cc, smpbo, prec_src1)) {
+        ggml_cuda_mul_mat_q_switch_type_tall(ctx, args, stream);
+    } else {
+        ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+    }
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

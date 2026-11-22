@@ -412,6 +412,152 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+// #47: the entry a failed load() found is held out of `states`, so the saves that make room for the retry cannot drop it
+static void test_server_prompt_cache_hold(testing & t) {
+    // 8 tokens from base: prompts from different bases share no prefix
+    auto make_prompt = [](llama_token base) {
+        llama_tokens toks;
+        for (llama_token i = 0; i < 8; i++) {
+            toks.push_back(base + i);
+        }
+        server_prompt res;
+        res.tokens = server_tokens(toks, false);
+        return res;
+    };
+    auto first_token = [](const server_prompt_cache_state & s) {
+        return s.prompt.tokens[0];
+    };
+    // the new prompt: the 8 tokens of base and 4 more
+    auto make_tokens = [](llama_token base) {
+        llama_tokens toks;
+        for (llama_token i = 0; i < 12; i++) {
+            toks.push_back(base + i);
+        }
+        return server_tokens(toks, false);
+    };
+
+    server_prompt_cache cache(0, 0);
+    cache.limit_size = 3000; // bytes, three entries of 1000
+
+    t.assert_true("alloc A", cache.alloc(make_prompt(100), 1000, 0) != nullptr);
+    t.assert_true("alloc B", cache.alloc(make_prompt(200), 1000, 0) != nullptr);
+    t.assert_true("alloc C", cache.alloc(make_prompt(300), 1000, 0) != nullptr);
+
+    // A, the oldest, is the one a failed restore found
+    cache.hold(cache.states.begin());
+    t.assert_equal("held: one entry", (size_t) 1, cache.held.size());
+    t.assert_equal("held: out of states", (size_t) 2, cache.states.size());
+    t.assert_equal("held bytes count against the limit", (size_t) 3000, cache.size());
+
+    // a save that makes room pops B, the oldest entry still in states, not A
+    t.assert_true("alloc D", cache.alloc(make_prompt(400), 1000, 0) != nullptr);
+    t.assert_true("A survives the alloc", !cache.held.empty() && first_token(cache.held.front()) == 100);
+    t.assert_true("B made room", !cache.states.empty() && first_token(cache.states.front()) == 300);
+
+    // a save that would fit only by dropping A is refused, and leaves A held
+    t.assert_true("alloc of 2500 refused", cache.alloc(make_prompt(500), 2500, 0) == nullptr);
+    t.assert_equal("A still held", (size_t) 1, cache.held.size());
+    t.assert_equal("the refusal drops nothing", (size_t) 2, cache.states.size());
+    t.assert_true("size within the limit", cache.size() <= cache.limit_size);
+
+    // update() trims states only
+    cache.limit_size = 1500;
+    cache.update();
+    t.assert_equal("update: A still held", (size_t) 1, cache.held.size());
+    t.assert_true("update: C and D drained, the held entry alone fits", cache.states.empty());
+
+    // the retry's search finds the held entry
+    {
+        server_prompt empty;
+        int lcp = 0;
+        auto pos = cache.find(empty, make_tokens(100), {}, lcp);
+        t.assert_true("find: the held entry", pos.list == &cache.held && pos.it == cache.held.begin());
+        t.assert_equal("find: lcp", 8, lcp);
+    }
+
+    // not consumed: unhold puts A back at the front of states, the oldest position
+    t.assert_equal("unhold: one entry back", (size_t) 1, cache.unhold());
+    t.assert_true("unhold: held empty", cache.held.empty());
+    t.assert_true("unhold: A at the front", !cache.states.empty() && first_token(cache.states.front()) == 100);
+
+    // consumed: the retry took A, unhold puts nothing back
+    cache.limit_size = 0;
+    cache.hold(cache.states.begin());
+    {
+        server_prompt prompt;
+        int lcp = 0;
+        auto pos = cache.find(prompt, make_tokens(100), {}, lcp);
+        t.assert_true("find again: the held entry", pos.list == &cache.held);
+        if (pos.list != nullptr) {
+            cache.take(pos, prompt);
+        }
+        t.assert_true("take: the prompt moved out", prompt.n_tokens() == 8 && prompt.tokens[0] == 100);
+    }
+    t.assert_equal("unhold after take: nothing back", (size_t) 0, cache.unhold());
+    bool has_a = false;
+    for (const auto & s : cache.states) {
+        has_a = has_a || first_token(s) == 100;
+    }
+    t.assert_true("consumed A is not in states", !has_a);
+
+    // no byte limit (--cache-ram -1), a token limit: held tokens count against it, update() would pop the new save
+    {
+        server_prompt_cache tc(-1, 20);
+        t.assert_true("tokens: alloc A", tc.alloc(make_prompt(100), 1000, 0) != nullptr);
+        t.assert_true("tokens: alloc B", tc.alloc(make_prompt(200), 1000, 0) != nullptr);
+        tc.hold(tc.states.begin());
+
+        // 8 held + 14 new > 20: refused before B is dropped or anything is copied
+        llama_tokens big;
+        for (llama_token i = 0; i < 14; i++) {
+            big.push_back(300 + i);
+        }
+        server_prompt big_prompt;
+        big_prompt.tokens = server_tokens(big, false);
+        t.assert_true("tokens: too large beside the held entry, refused", tc.alloc(big_prompt, 1000, 0) == nullptr);
+        t.assert_equal("tokens: the refusal drops nothing", (size_t) 1, tc.states.size());
+        t.assert_equal("tokens: A still held", (size_t) 1, tc.held.size());
+
+        // a save that fits beside the held entry is still taken
+        t.assert_true("tokens: alloc C fits", tc.alloc(make_prompt(400), 1000, 0) != nullptr);
+
+        // update() pops B (8 + 8 + 8 > 20), never the held A or the new C
+        tc.update();
+        t.assert_equal("tokens: update, A still held", (size_t) 1, tc.held.size());
+        t.assert_equal("tokens: update, only C left in states", (size_t) 1, tc.states.size());
+        t.assert_true("tokens: update, C in states", !tc.states.empty() && first_token(tc.states.front()) == 400);
+
+        // a prompt fully contained in the held entry is not saved twice
+        llama_tokens part;
+        for (llama_token i = 0; i < 4; i++) {
+            part.push_back(100 + i);
+        }
+        server_prompt part_prompt;
+        part_prompt.tokens = server_tokens(part, false);
+        t.assert_true("held: contained prompt not saved again", tc.alloc(part_prompt, 1000, 0) == nullptr);
+    }
+
+    // a byte limit: the byte guard bounds held + new, and the token limit (n_ctx in production) must not refuse
+    // what fits in bytes; 500 bytes per token, so the byte limit allows only 20 tokens, as limit_tokens does
+    {
+        server_prompt_cache bc(0, 20);
+        bc.limit_size = 10000; // bytes
+        t.assert_true("bytes: alloc A", bc.alloc(make_prompt(100), 4000, 0) != nullptr);
+        t.assert_true("bytes: alloc B", bc.alloc(make_prompt(200), 4000, 0) != nullptr);
+        bc.hold(bc.states.begin());
+
+        // 8 held + 14 new > 20 tokens, but 4000 + 4000 <= 10000 bytes: accepted, B makes room
+        llama_tokens big;
+        for (llama_token i = 0; i < 14; i++) {
+            big.push_back(300 + i);
+        }
+        server_prompt big_prompt;
+        big_prompt.tokens = server_tokens(big, false);
+        t.assert_true("bytes: fits in bytes beside the held entry, accepted", bc.alloc(big_prompt, 4000, 0) != nullptr);
+        t.assert_equal("bytes: A still held", (size_t) 1, bc.held.size());
+    }
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -525,7 +671,9 @@ static void test_server_pipe(testing & t) {
         server_pipe<int> p;
         std::thread producer([&]() {
             for (int i = 0; i < n; i++) {
-                p.write(int(i));
+                // MSVC 2019 rejected p.write(int(i)) here with C2664 (cannot convert 'int' to 'T &&')
+                int v = i;
+                p.write(std::move(v));
             }
             p.close_write();
         });
@@ -1087,6 +1235,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_prompt_cache_hold", test_server_prompt_cache_hold);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_queue_yield", test_server_queue_yield);
     t.test("decision_escape", test_decision_escape);
