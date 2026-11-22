@@ -613,7 +613,7 @@ static void test_server_pipe(testing & t) {
         server_pipe<int> p;
         std::thread producer([&]() {
             for (int i = 0; i < n; i++) {
-                // MSVC 2019 gives int(i) as an lvalue here (C2664 on T &&)
+                // MSVC 2019 rejected p.write(int(i)) here with C2664 (cannot convert 'int' to 'T &&')
                 int v = i;
                 p.write(std::move(v));
             }
