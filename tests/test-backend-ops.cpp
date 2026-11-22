@@ -16549,6 +16549,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // TEST (2026-11-21, TODO #50): prompt-reading matmuls at -ub 128 (and a 32-token tail), for the MMQ tile height
+    // A/B (GGML_CUDA_MMQ_PASCAL_DP4A_I). Shapes and types from the GGUF headers: m = output rows, k = inner.
+    if (getenv("TBO_MMQ50")) {
+        for (int64_t n : { 128, 32 }) {
+            // Qwen3.6-35B-A3B UD-Q4_K_M: routed experts (256, 8 used) and the Q8_0 dense projections
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+            // Qwen3.8-27B UD-Q4_K_M (dense): FFN gate/up and down, the GDN qkv and out projections
+            for (ggml_type t : { GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K }) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
+            }
+            for (ggml_type t : { GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K }) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 5120, n, 17408, {1, 1}, {1, 1}));
+            }
+            for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 10240, n, 5120, {1, 1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 5120, n, 6144, {1, 1}, {1, 1}));
+        }
+        return test_cases;
+    }
+
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));
