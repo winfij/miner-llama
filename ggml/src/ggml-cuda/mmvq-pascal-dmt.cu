@@ -886,6 +886,8 @@ static void dmt_launch_type(const int nt, const int r, const dmt_args & p, const
 //     next tile ahead (6 at 7 and 8 tokens), so 5 to 8 tokens at K = 6144 (L = 8) need 6 warps. Each token's sums are
 //     the one-token kernel's as above. The products this kernel takes at 5 to 8 tokens are taken by the file
 //     (ggml_cuda_mmvq_pascal_dmt_takes) even where whole staging holds no warp or one.
+//   - 2 to 4 tokens (GGML_CUDA_MMVQ_PASCAL_DMT_KT=3, TODO #86): the same kernel at NT = 2 to 4 for the products whole
+//     staging holds no warp of (K = 17408), taken by ggml_cuda_mmvq_pascal_dmt_takes at R = 1.
 
 #define DMT_KT_NW_MAX 6 // warps per block, at most
 #define DMT_KT_EU     4 // 16-byte units of the raw tile a thread loads ahead, at most, at 2 to 4 tokens
@@ -1150,7 +1152,9 @@ static __global__ void mul_mat_vec_q_pascal_dmt_kt(const dmt_args p, const int n
 
 // GGML_CUDA_MMVQ_PASCAL_DMT_KT: 0 (default) off; 1 the K tiles where they are faster on a P106: Q4_K's products of 4
 // tokens whose whole activations leave the kernel above at most DMT_KT_FULL_MAX warps a block (at Flash-Next's widths
-// K = 6144: 3 warps, the tiles 6); 2 wherever the tiles fit, for the checks. Only with GGML_CUDA_MMVQ_PASCAL_DMT on and
+// K = 6144: 3 warps, the tiles 6); 2 wherever the tiles fit, for the checks; 3 (TODO #86) the 2 to 4 tokens whose whole
+// staging holds no warp (Qwen3.8-27B ffn_down, K = 17408: IQ4_XS's 3 and 4 tokens, Q4_K's 2 to 4; IQ4_XS's 2 tokens
+// there keep one warp of whole staging), at R = 1, nothing else. Only with GGML_CUDA_MMVQ_PASCAL_DMT on and
 // at R = 1.
 static int dmt_kt_mode() {
     static const int mode = dmt_env("GGML_CUDA_MMVQ_PASCAL_DMT_KT", 0);
@@ -1210,7 +1214,11 @@ static int dmt_kt_nw(const ggml_type type, const int nt, const int nsb, const in
     const int mode = ro8 ? dmt_ro8_kt_mode() : dmt_kt_mode();
     // the tiles have IQ4_XS's and Q4_K's steps and staging, at 2 to 8 tokens, only; any other product this file takes
     // keeps its own kernel
-    if ((mode != 1 && mode != 2) || (type != GGML_TYPE_IQ4_XS && type != GGML_TYPE_Q4_K) || nt < 2 || nt > DMT_RO8_COLS) {
+    if ((mode < 1 || mode > 3) || (type != GGML_TYPE_IQ4_XS && type != GGML_TYPE_Q4_K) || nt < 2 || nt > DMT_RO8_COLS) {
+        return 0;
+    }
+    // _KT=3 (TODO #86): only 2 to 4 tokens, only where whole staging holds no warp (nw_full == 0)
+    if (mode == 3 && (ro8 || nw_full != 0)) {
         return 0;
     }
     // _KT=1: only where they gain on a P106 (C808); _RO8_KT=1: where the kernel above holds at most DMT_KT_FULL_MAX warps
@@ -1228,7 +1236,7 @@ static int dmt_kt_nw(const ggml_type type, const int nt, const int nsb, const in
     if (nw == 0 || nt * (18 << lpr_log2) > dmt_kt_eu_nt(nt) * nw * WARP_SIZE) {
         return 0;
     }
-    return mode == 2 || nw > nw_full ? nw : 0;
+    return mode >= 2 || nw > nw_full ? nw : 0;
 }
 
 template <ggml_type type, int NT, int M, bool PF>
@@ -1369,6 +1377,12 @@ bool ggml_cuda_mmvq_pascal_dmt_takes(const ggml_type type, const int64_t K, cons
     if (ncols > DMT_MAX_COLS && dmt_kt_nw(type, (int) ncols, nsb, nw) > 0) {
         return true;
     }
+    // _DMT_KT=3 (TODO #86): 2 to 4 tokens that whole staging cannot hold even one warp of (the R = 1 launcher runs the
+    // tiles first; at R = 2 it skips them, so only R = 1 products are taken here)
+    if (ncols <= DMT_MAX_COLS && nw == 0 && dmt_pick_r(type, (int) ncols, nsb) == 1 &&
+            dmt_kt_nw(type, (int) ncols, nsb, 0) > 0) {
+        return true;
+    }
     return one_warp_declined && dmt_nw_env() != 1 ? nw >= 2 : nw > 0;
 }
 
@@ -1390,6 +1404,11 @@ bool ggml_cuda_mmvq_pascal_dmt(const ggml_type type, const void * vx, const void
     const int nw  = dmt_nw(type, nt, nsb, r);
     if (r == 1 && dmt_kt(type, vx, vy, dst, nt, nsb, nrows, row_bytes, col_bytes_y, stride_col_dst, nw, stream)) {
         return true;
+    }
+    // nw == 0: _takes took this product for the K tiles (_DMT_KT=3) and they declined (activations not 16-byte aligned);
+    // the kernel below has no warp to run it with (2048 / (nw * WARP_SIZE) would divide by zero), so the next kernel gets it
+    if (nw == 0) {
+        return false;
     }
     // a product of 5 to 8 tokens taken for the K tiles (C794) that they could not launch (activations not 16-byte
     // aligned) and that the kernel below would run at fewer warps than _takes allows: the other kernels' (the same
