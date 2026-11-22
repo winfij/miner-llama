@@ -9,6 +9,11 @@
 namespace {
 
 constexpr int FTP_NCOLS2   = 8; // query heads per KV head in one block (the GQA group)
+// GGML_CUDA_FATTN_PASCAL_GQA=1: a GQA group that is not a multiple of 8 (Qwen3.8-27B: 6), head 256. The tile kernel
+// takes 8 tokens x 2 heads per block (G = 2; the same 16 columns, so K/V are read once per 16 columns as at 8 heads),
+// the decode kernel one token x 6 heads (its 8-slot lane reduction gets two zero inputs).
+constexpr int FTP_NCOLS2_G2 = 2;
+constexpr int FDP_NH_6      = 6;
 constexpr int FTP_NWARPS   = 4;
 constexpr int FTP_NTHREADS = FTP_NWARPS*WARP_SIZE;
 #ifndef FTP_MIN_BLOCKS
@@ -34,13 +39,16 @@ template <> struct ftp_config<256> {
     static constexpr int PPAD   = 0;
 };
 
-template <int D> struct ftp_shape {
+// G: query heads per block (FTP_NCOLS2, or FTP_NCOLS2_G2 with GGML_CUDA_FATTN_PASCAL_GQA); the columns per block stay
+// the same, the tokens per block scale with 8/G
+template <int D, int G = FTP_NCOLS2> struct ftp_shape {
     using cfg = ftp_config<D>;
-    static constexpr int ncols1 = cfg::ncols1;
+    static constexpr int ncols1 = cfg::ncols1*FTP_NCOLS2/G;
     static constexpr int T      = cfg::T;
     static constexpr int DC     = cfg::DC;
     static constexpr int TV     = cfg::TV;
-    static constexpr int C      = ncols1*FTP_NCOLS2; // columns (token x head) per block
+    static constexpr int TPL    = G >= 4 ? 1 : 4/G;    // tokens among a lane's 4 columns
+    static constexpr int C      = ncols1*G;            // columns (token x head) per block
     static constexpr int CW     = C/FTP_NWARPS;      // columns per warp
     static constexpr int NCGW   = CW/4;              // groups of 4 columns per warp
     static constexpr int NKG    = WARP_SIZE/NCGW;    // lanes per column group: key groups (scores), dimension groups (output)
@@ -53,7 +61,8 @@ template <int D> struct ftp_shape {
     static constexpr int NVC    = T/TV;              // V chunks per tile
     static constexpr int BUF    = T*KS > TV*VS ? T*KS : TV*VS;
 
-    static_assert(CW % 4 == 0 && FTP_NCOLS2 % 4 == 0, "a lane's 4 columns must belong to one token");
+    static_assert(C == cfg::ncols1*FTP_NCOLS2, "the columns per block do not depend on G");
+    static_assert(CW % 4 == 0 && (G % 4 == 0 || 4 % G == 0), "a lane's 4 columns are whole tokens or part of one");
     static_assert(T % NKG == 0 && D % (4*NKG) == 0, "bad lane split");
     static_assert(T*DC/8 == FTP_NTHREADS, "each thread stages 8 dimensions of one key per K chunk");
     static_assert(TV*D/8 == FTP_NTHREADS, "each thread stages 8 dimensions of one key per V chunk");
@@ -197,7 +206,7 @@ __constant__ int ftp_fault_dev = 0;
 // split (head 128): the scores are computed by lanes (16 key groups x the 2 halves of the head dimension), each with 4
 // keys x the warp's 8 columns over its half (128 FMAs per 12 float4 loads instead of 64 per 8), and lane l and l ^ 16
 // then swap the partial sums of each other's columns, which leaves the same layout as without the split.
-template <int D, ggml_type type_K, ggml_type type_V, bool split, bool lds, bool kdp = false>
+template <int D, ggml_type type_K, ggml_type type_V, bool split, bool lds, bool kdp = false, int G = FTP_NCOLS2>
 __launch_bounds__(FTP_NTHREADS, FTP_MIN_BLOCKS)
 static __global__ void flash_attn_tile_pascal(
         const char * Q_ptr,
@@ -227,7 +236,7 @@ static __global__ void flash_attn_tile_pascal(
     // from Q, K and the mask
     GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13, ne31, ne32, nb32);
 
-    using S = ftp_shape<D>;
+    using S = ftp_shape<D, G>;
     using piece_K = std::conditional_t<lds, ftp_tpiece<type_K>, ftp_piece<type_K>>;
     using piece_V = std::conditional_t<lds, ftp_tpiece<type_V>, ftp_piece<type_V>>;
     constexpr int ncols1 = S::ncols1;
@@ -251,18 +260,23 @@ static __global__ void flash_attn_tile_pascal(
     const int tid  = threadIdx.y*WARP_SIZE + lane;
     const int kg   = lane % NKG;                         // key group (scores) and dimension group (output)
     const int col0 = threadIdx.y*S::CW + (lane/NKG)*4;  // the first of this lane's 4 columns
-    const int jtok = col0 / FTP_NCOLS2;                  // the lane's token within the block
-    const int hcol = col0 % FTP_NCOLS2;                  // the head of col0 within the GQA group
+    const int jtok = col0 / G;                           // the lane's (first) token within the block
+    const int hcol = col0 % G;                           // the head of col0 within the block's heads
+    constexpr int TPL = S::TPL;                          // G < 4: column j of the lane is token jtok + j/G, head j % G
 
     const int col_Q_0   = blockIdx.x*ncols1;
-    const int sequence  = blockIdx.z / (ne02/FTP_NCOLS2);
-    const int head0     = blockIdx.z*FTP_NCOLS2 - sequence*ne02;
+    const int sequence  = blockIdx.z / (ne02/G);
+    const int head0     = blockIdx.z*G - sequence*ne02;
     const int gqa_ratio = ne02 / ne12;
 
     const char * K_h   = K + nb13*sequence + int64_t(nb12)*(head0/gqa_ratio);
     const char * V_h   = V + nb23*sequence + int64_t(nb22)*(head0/gqa_ratio);
-    const half * maskh = (const half *) (mask_ptr + nb33*(sequence % ne33))
-                       + int64_t(fastmodulo(col_Q_0 + jtok, ne01))*(nb31/sizeof(half));
+    const half * maskh[TPL]; // the mask rows of the lane's tokens
+#pragma unroll
+    for (int t = 0; t < TPL; ++t) {
+        maskh[t] = (const half *) (mask_ptr + nb33*(sequence % ne33))
+                 + int64_t(fastmodulo(col_Q_0 + jtok + t, ne01))*(nb31/sizeof(half));
+    }
 
     __shared__ __align__(16) float Q_s[S::C*D];
     __shared__ __align__(16) float KV_s[S::BUF];
@@ -284,8 +298,8 @@ static __global__ void flash_attn_tile_pascal(
         const float * Q_f = (const float *) (Q + int64_t(nb03)*sequence + int64_t(nb02)*head0);
         const int jc = tid / (D/32);
         const int b  = tid % (D/32);
-        const int j  = jc / FTP_NCOLS2;
-        const int c  = jc % FTP_NCOLS2;
+        const int j  = jc / G;
+        const int c  = jc % G;
         const float * src = Q_f + c*(nb02/sizeof(float)) + fastmodulo(col_Q_0 + j, ne01)*(nb01/sizeof(float)) + 32*b;
         float x[32];
         float amax = 0.0f;
@@ -319,8 +333,8 @@ static __global__ void flash_attn_tile_pascal(
             const int i  = i0 + tid;
             const int jc = i / (D/4);
             const int d4 = i % (D/4);
-            const int j  = jc / FTP_NCOLS2;
-            const int c  = jc % FTP_NCOLS2;
+            const int j  = jc / G;
+            const int c  = jc % G;
             float4 t = *(const float4 *) (Q_f + c*(nb02/sizeof(float)) + fastmodulo(col_Q_0 + j, ne01)*(nb01/sizeof(float)) + 4*d4);
             t.x *= scale;
             t.y *= scale;
@@ -363,11 +377,14 @@ static __global__ void flash_attn_tile_pascal(
         piece_V::store(pv, V_st);
     };
 
-    half mask_pf[KA];
+    half mask_pf[TPL][KA];
     auto load_mask = [&](const int k0) {
 #pragma unroll
-        for (int i = 0; i < KA; ++i) {
-            mask_pf[i] = maskh[k0 + kg + NKG*i];
+        for (int t = 0; t < TPL; ++t) {
+#pragma unroll
+            for (int i = 0; i < KA; ++i) {
+                mask_pf[t][i] = maskh[t][k0 + kg + NKG*i];
+            }
         }
     };
 
@@ -397,12 +414,15 @@ static __global__ void flash_attn_tile_pascal(
 
 #pragma unroll 1
     while (k0 < k_VKQ_max) {
-        float mask_f[KA];
+        float mask_f[TPL][KA];
         bool  any_key = false;
 #pragma unroll
-        for (int i = 0; i < KA; ++i) {
-            mask_f[i] = __half2float(mask_pf[i]);
-            any_key   = any_key || mask_f[i] != -INFINITY;
+        for (int t = 0; t < TPL; ++t) {
+#pragma unroll
+            for (int i = 0; i < KA; ++i) {
+                mask_f[t][i] = __half2float(mask_pf[t][i]);
+                any_key      = any_key || mask_f[t][i] != -INFINITY;
+            }
         }
 
         // skip a tile that no token of the block can see; the barrier also ends the previous tile's reads of KV_s
@@ -521,7 +541,7 @@ static __global__ void flash_attn_tile_pascal(
             KQ_max_new[j] = KQ_max[j];
 #pragma unroll
             for (int i = 0; i < KA; ++i) {
-                KQ[i][j] += mask_f[i];
+                KQ[i][j] += mask_f[TPL == 1 ? 0 : j/G][i];
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], KQ[i][j] + FATTN_KQ_MAX_OFFSET);
             }
 #pragma unroll
@@ -613,7 +633,7 @@ static __global__ void flash_attn_tile_pascal(
     if (sinks && blockIdx.y == 0 && fault != 2) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float sink = sinks[head0 + hcol + j];
+            const float sink = sinks[head0 + (hcol + j) % G];
 
             const float KQ_max_new_j = fmaxf(KQ_max[j], sink);
             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new_j);
@@ -630,18 +650,22 @@ static __global__ void flash_attn_tile_pascal(
         }
     }
 
-    if (col_Q_0 + jtok >= int(ne01.z)) {
+    if (TPL == 1 && col_Q_0 + jtok >= int(ne01.z)) {
         return;
     }
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
+        const int tj = TPL == 1 ? 0 : j/G; // the column's token after jtok
+        if (TPL > 1 && col_Q_0 + jtok + tj >= int(ne01.z)) {
+            continue;
+        }
         float out_scale = gridDim.y == 1 ? 1.0f/KQ_sum[j] : 1.0f;
         if (fault == 1) {
             out_scale *= 1.05f;
         }
 
-        const int j_dst_unrolled = ((sequence*int(ne01.z) + col_Q_0 + jtok)*ne02 + head0 + hcol + j)*gridDim.y + blockIdx.y;
+        const int j_dst_unrolled = ((sequence*int(ne01.z) + col_Q_0 + jtok + tj)*ne02 + head0 + (hcol + j) % G)*gridDim.y + blockIdx.y;
 
 #pragma unroll
         for (int q = 0; q < OQ; ++q) {
@@ -692,7 +716,7 @@ static __device__ __forceinline__ void fdp_load(fdp_piece & p, const char * row,
     p.d  = t.d;
 }
 
-template <int D>
+template <int D, bool skip, int NH = FTP_NCOLS2>
 __launch_bounds__(FDP_NWARPS*WARP_SIZE, 3)
 static __global__ void flash_attn_dec_pascal(
         const char * Q_ptr,
@@ -722,7 +746,10 @@ static __global__ void flash_attn_dec_pascal(
     GGML_UNUSED_VARS(sinks_ptr, KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13,
         ne31, ne32, nb32);
     static_assert(D == 256, "head 256 only: 8 dimensions per lane");
-    constexpr int NH = FTP_NCOLS2;
+    // NH heads per block (8, or 6 with GGML_CUDA_FATTN_PASCAL_GQA); the lane reduction and the per-head shared arrays
+    // keep NS = 8 slots, so with 6 heads lanes 24-31 carry two zero-score slots that are never read back
+    static_assert(NH == 8 || NH == 6, "8 or 6 heads per block");
+    constexpr int NS = 8;
 
     const int lane = threadIdx.x;
     const int w    = threadIdx.y;
@@ -742,11 +769,11 @@ static __global__ void flash_attn_dec_pascal(
     const half * maskh = (const half *) (mask_ptr + nb33*(sequence % ne33))
                        + int64_t(fastmodulo(tok, ne01))*(nb31/sizeof(half));
 
-    __shared__ __align__(16) float P_s[FDP_NWARPS][FDP_KW*NH]; // probabilities, [key][head]
-    __shared__ __align__(16) float A_s[FDP_NWARPS][NH];        // rescale factors per head
+    __shared__ __align__(16) float P_s[FDP_NWARPS][FDP_KW*NS]; // probabilities, [key][head slot]
+    __shared__ __align__(16) float A_s[FDP_NWARPS][NS];        // rescale factors per head slot
     __shared__ __align__(16) float O_s[NH*D];                  // the warps' outputs, summed at the end
-    __shared__ float M_s[FDP_NWARPS][NH];
-    __shared__ float S_s[FDP_NWARPS][NH];
+    __shared__ float M_s[FDP_NWARPS][NS];
+    __shared__ float S_s[FDP_NWARPS][NS];
 
     ggml_cuda_pdl_sync();
 
@@ -807,6 +834,18 @@ static __global__ void flash_attn_dec_pascal(
 
 #pragma unroll 1
     for (int k0 = blockIdx.y*FDP_T + w*FDP_KW; k0 < k_VKQ_max; k0 += k_step) {
+        if (skip) {
+            // GGML_CUDA_FATTN_DEC_PASCAL_SKIP: a slice whose 32 keys are all masked adds nothing (the maximum stays, the
+            // rescale is 1, the probabilities 0), so the warp skips its K/V loads. Another sequence's cells in a unified
+            // KV cache (-kvu) are such runs: there the mask is dense over every sequence's cells. Fault 4 decides on the
+            // first key alone, skipping live keys after a masked one.
+            static_assert(FDP_KW == WARP_SIZE, "one mask value per lane");
+            const bool live = __half_as_ushort(maskh[k0 + lane]) != 0xFC00u; // not -inf
+            const bool any  = fault == 4 ? __half_as_ushort(maskh[k0]) != 0xFC00u : __any_sync(0xFFFFFFFF, live);
+            if (!any) {
+                continue;
+            }
+        }
         const char * K_t = K_h + int64_t(k0)*nb11;
         const char * V_t = V_h + int64_t(k0)*nb21;
 
@@ -834,11 +873,16 @@ static __global__ void flash_attn_dec_pascal(
             const unsigned mw[4] = {mcu.x, mcu.y, mcu.z, mcu.w}; // no address of mcu: that put it on the stack
 #pragma unroll
             for (int j = 0; j < FDP_KB; ++j) {
-                float v[NH];
+                float v[NS];
 #pragma unroll
-                for (int h = 0; h < NH; ++h) {
-                    const int s = ggml_cuda_dp4a(cu[j].q1, Qi[h][1], ggml_cuda_dp4a(cu[j].q0, Qi[h][0], 0));
-                    v[h] = float(s)*(Qd[h]*cu[j].d);
+                for (int h = 0; h < NS; ++h) {
+                    if (h < NH) {
+                        const int hq = h < NH ? h : 0; // h is a constant here: no dead-branch index past Qi
+                        const int s = ggml_cuda_dp4a(cu[j].q1, Qi[hq][1], ggml_cuda_dp4a(cu[j].q0, Qi[hq][0], 0));
+                        v[h] = float(s)*(Qd[hq]*cu[j].d);
+                    } else {
+                        v[h] = 0.0f;
+                    }
                 }
                 // butterfly: after the xor-16/8/4 steps each lane holds one head's partial (head lane/4), then a sum
                 {
@@ -869,7 +913,7 @@ static __global__ void flash_attn_dec_pascal(
                 v[0] += __shfl_xor_sync(0xFFFFFFFF, v[0], 1, WARP_SIZE);
                 const float mf = __half2float(__ushort_as_half((unsigned short) (mw[j/2] >> (16*(j % 2)))));
                 if (q4 == j % 4) {
-                    P_w[(kb*FDP_KB + j)*NH + hl] = v[0] + mf;
+                    P_w[(kb*FDP_KB + j)*NS + hl] = v[0] + mf;
                 }
             }
 #pragma unroll
@@ -885,7 +929,7 @@ static __global__ void flash_attn_dec_pascal(
         float mx = KQ_max;
 #pragma unroll
         for (int i = 0; i < FDP_KW/4; ++i) {
-            sc[i] = P_w[(q4 + 4*i)*NH + hl];
+            sc[i] = P_w[(q4 + 4*i)*NS + hl];
             mx = fmaxf(mx, sc[i]);
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFF, mx, 1, WARP_SIZE));
@@ -897,7 +941,7 @@ static __global__ void flash_attn_dec_pascal(
         for (int i = 0; i < FDP_KW/4; ++i) {
             sc[i] = expf(sc[i] - KQ_max);
             sum_add += sc[i];
-            P_w[(q4 + 4*i)*NH + hl] = sc[i];
+            P_w[(q4 + 4*i)*NS + hl] = sc[i];
         }
         sum_add += __shfl_xor_sync(0xFFFFFFFF, sum_add, 1, WARP_SIZE);
         sum_add += __shfl_xor_sync(0xFFFFFFFF, sum_add, 2, WARP_SIZE);
@@ -910,7 +954,7 @@ static __global__ void flash_attn_dec_pascal(
         {
             const float4 a0 = *(const float4 *) (A_w + 0);
             const float4 a1 = *(const float4 *) (A_w + 4);
-            const float a[NH] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float a[NS] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
 #pragma unroll
             for (int h = 0; h < NH; ++h) {
 #pragma unroll
@@ -932,9 +976,9 @@ static __global__ void flash_attn_dec_pascal(
 #pragma unroll
             for (int j = 0; j < FDP_KB; ++j) {
                 const int k = kb*FDP_KB + j;
-                const float4 p0 = *(const float4 *) (P_w + k*NH + 0);
-                const float4 p1 = *(const float4 *) (P_w + k*NH + 4);
-                const float p[NH] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+                const float4 p0 = *(const float4 *) (P_w + k*NS + 0);
+                const float4 p1 = *(const float4 *) (P_w + k*NS + 4);
+                const float p[NS] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
                 float x[8];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -1001,7 +1045,34 @@ static __global__ void flash_attn_dec_pascal(
         return;
     }
     // thread tid writes head tid/16, dimensions (tid % 16)*16 .. +15
-    {
+    if constexpr (NH != 8) {
+        // 6 heads: NH*D/4 float4s over the block's threads, head by head
+        for (int i4 = tid; i4 < NH*D/4; i4 += FDP_NWARPS*WARP_SIZE) {
+            const int h  = i4 / (D/4);
+            const int d0 = (i4 % (D/4))*4;
+            float m = M_s[0][h];
+#pragma unroll
+            for (int u = 1; u < FDP_NWARPS; ++u) {
+                m = fmaxf(m, M_s[u][h]);
+            }
+            float s = 0.0f;
+#pragma unroll
+            for (int u = 0; u < FDP_NWARPS; ++u) {
+                s += S_s[u][h]*expf(M_s[u][h] - m);
+            }
+            float out_scale = gridDim.y == 1 ? 1.0f/s : 1.0f;
+            if (fault == 1) {
+                out_scale *= 1.05f;
+            }
+            const int j_dst_unrolled = ((sequence*int(ne01.z) + tok)*ne02 + head0 + h)*gridDim.y + blockIdx.y;
+            const float4 o = *(const float4 *) (O_s + h*D + d0);
+            *(float4 *) (dst_ptr + int64_t(j_dst_unrolled)*D + d0) =
+                make_float4(o.x*out_scale, o.y*out_scale, o.z*out_scale, o.w*out_scale);
+            if (gridDim.y != 1 && d0 == 0) {
+                dst_meta_ptr[j_dst_unrolled] = make_float2(m, s);
+            }
+        }
+    } else {
         const int h = tid / (FDP_NWARPS*WARP_SIZE/NH);
         const int d0 = (tid % (FDP_NWARPS*WARP_SIZE/NH)) * (D/(FDP_NWARPS*WARP_SIZE/NH));
         float m = M_s[0][h];
@@ -1043,12 +1114,12 @@ static __global__ void flash_attn_dec_pascal(
 #endif // FLASH_ATTN_AVAILABLE
 }
 
-template <int D, ggml_type type_K, ggml_type type_V, bool split, bool lds = false>
+template <int D, ggml_type type_K, ggml_type type_V, bool split, bool lds = false, bool kdp = false, int G = FTP_NCOLS2>
 static void ftp_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    using S = ftp_shape<D>;
-    const fattn_kernel_t kernel = flash_attn_tile_pascal<D, type_K, type_V, split, lds>;
+    using S = ftp_shape<D, G>;
+    const fattn_kernel_t kernel = flash_attn_tile_pascal<D, type_K, type_V, split, lds, kdp, G>;
     // K and V are read in their own types: no F16 copy
-    launch_fattn<D, S::ncols1, FTP_NCOLS2>(ctx, dst, kernel, FTP_NWARPS, 0, S::T, false, false, false, false, WARP_SIZE);
+    launch_fattn<D, S::ncols1, G>(ctx, dst, kernel, FTP_NWARPS, 0, S::T, false, false, false, false, WARP_SIZE);
 }
 
 static int ftp_env_int(const char * name, const int dflt) {
@@ -1078,6 +1149,12 @@ static int fdp_max_rows() {
     return n;
 }
 
+// the decode kernel skips 32-key slices that are all masked; 0 = off (default)
+static bool fdp_skip() {
+    static const bool s = ftp_env_int("GGML_CUDA_FATTN_DEC_PASCAL_SKIP", 0) != 0;
+    return s;
+}
+
 // Q8_0 loads decoded at store in the tile kernel (ftp_tpiece); 0 = decoded at load (default)
 static bool ftp_lds() {
     static const bool l = ftp_env_int("GGML_CUDA_FATTN_TILE_PASCAL_LDS", 0) != 0;
@@ -1088,6 +1165,14 @@ static bool ftp_lds() {
 static bool ftp_kdp() {
     static const bool k = ftp_env_int("GGML_CUDA_FATTN_TILE_PASCAL_KDP", 0) != 0;
     return k;
+}
+
+// GQA groups that are a multiple of 2 but not of 8 (Qwen3.8-27B: 6) at head 256: the tile kernel at 2 heads x 8 tokens
+// per block, the decode kernel at 6 heads when the group is a multiple of 6; 0 = such models use the stock kernels
+// (default)
+static bool ftp_gqa() {
+    static const bool g = ftp_env_int("GGML_CUDA_FATTN_PASCAL_GQA", 0) != 0;
+    return g;
 }
 
 static int ftp_fault() {
@@ -1139,7 +1224,8 @@ bool ggml_cuda_fattn_tile_pascal_supported(const int device, const ggml_tensor *
     if (!f16 && !q8_0) {
         return false;
     }
-    if (K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0 || (Q->ne[2]/K->ne[2]) % FTP_NCOLS2 != 0 ||
+    if (K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0 ||
+            !((Q->ne[2]/K->ne[2]) % FTP_NCOLS2 == 0 || (ftp_gqa() && D == 256 && (Q->ne[2]/K->ne[2]) % FTP_NCOLS2_G2 == 0)) ||
             V->ne[1] != K->ne[1] || V->ne[2] != K->ne[2] || K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
         return false;
     }
@@ -1180,21 +1266,38 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
 
     const ggml_tensor * K = dst->src[1];
     const bool q8_0 = K->type == GGML_TYPE_Q8_0;
+    const int  gqa  = (int) (dst->src[0]->ne[2] / K->ne[2]);
+    const bool g8   = gqa % FTP_NCOLS2 == 0; // otherwise GGML_CUDA_FATTN_PASCAL_GQA, head 256, a multiple of 2
+    if (!g8) {
+        static bool logged_gqa = false;
+        if (!logged_gqa) {
+            logged_gqa = true;
+            GGML_LOG_INFO("%s: compute-6.1 attention at GQA %d: 2 heads x 8 tokens per prompt block%s (GGML_CUDA_FATTN_PASCAL_GQA)\n",
+                __func__, gqa, gqa % FDP_NH_6 == 0 ? ", 6 heads per decode block" : "");
+        }
+    }
 
     // the one-token decode kernel (GGML_CUDA_FATTN_DEC_PASCAL); the mask is read as 16-byte vectors of 8 keys
     {
         const ggml_tensor * Q    = dst->src[0];
         const ggml_tensor * mask = dst->src[3];
-        if (q8_0 && Q->ne[0] == 256 && Q->ne[1] <= fdp_max_rows() && dst->src[4] == nullptr &&
+        if (q8_0 && Q->ne[0] == 256 && Q->ne[1] <= fdp_max_rows() && dst->src[4] == nullptr && (g8 || gqa % FDP_NH_6 == 0) &&
                 ftp_aligned(mask->data, 16) && mask->nb[1] % 16 == 0 && mask->nb[3] % 16 == 0) {
             static bool logged_dec = false;
             if (!logged_dec) {
                 logged_dec = true;
-                GGML_LOG_INFO("%s: compute-6.1 decode attention kernel: head 256, q8_0 K/V, up to %d rows (GGML_CUDA_FATTN_DEC_PASCAL)\n",
-                    __func__, fdp_max_rows());
+                GGML_LOG_INFO("%s: compute-6.1 decode attention kernel: head 256, q8_0 K/V, up to %d rows (GGML_CUDA_FATTN_DEC_PASCAL)%s\n",
+                    __func__, fdp_max_rows(), fdp_skip() ? ", masked 32-key slices skipped (GGML_CUDA_FATTN_DEC_PASCAL_SKIP)" : "");
             }
-            launch_fattn<256, 1, FTP_NCOLS2>(ctx, dst, flash_attn_dec_pascal<256>, FDP_NWARPS, 0, FDP_T,
-                false, false, false, false, WARP_SIZE);
+            if (g8) {
+                launch_fattn<256, 1, FTP_NCOLS2>(ctx, dst,
+                    fdp_skip() ? flash_attn_dec_pascal<256, true> : flash_attn_dec_pascal<256, false>, FDP_NWARPS, 0, FDP_T,
+                    false, false, false, false, WARP_SIZE);
+            } else {
+                launch_fattn<256, 1, FDP_NH_6>(ctx, dst,
+                    fdp_skip() ? flash_attn_dec_pascal<256, true, FDP_NH_6> : flash_attn_dec_pascal<256, false, FDP_NH_6>,
+                    FDP_NWARPS, 0, FDP_T, false, false, false, false, WARP_SIZE);
+            }
             return true;
         }
     }
@@ -1230,7 +1333,18 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
             }
             break;
         case 256:
-            if (q8_0 && ftp_kdp()) {
+            if (!g8) {
+                constexpr int G = FTP_NCOLS2_G2;
+                if (q8_0 && ftp_kdp()) {
+                    ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true, true, G>(ctx, dst);
+                } else if (q8_0 && ftp_lds()) {
+                    ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true, false, G>(ctx, dst);
+                } else if (q8_0) {
+                    ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, false, G>(ctx, dst);
+                } else {
+                    ftp_launch<256, GGML_TYPE_F16, GGML_TYPE_F16, false, false, false, G>(ctx, dst);
+                }
+            } else if (q8_0 && ftp_kdp()) {
                 static bool logged_kd = false;
                 if (!logged_kd) {
                     logged_kd = true;
