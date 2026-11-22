@@ -180,9 +180,18 @@ struct server_slot_plan {
     bool update_cache = false;
 };
 
+// LLAMA_SLOT_PICK_EXTEND, read once per process
+int32_t server_slot_pick_extend_env();
+
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
+    // #102, LLAMA_SLOT_PICK_EXTEND=<n> (0 or unset: off, as upstream). On, a task without id_slot goes to the slot it
+    // extends (the slot's cached tokens are a prefix of the task's, all but at most their last n; the longest such
+    // slot), else to an empty slot, else as before (the similarity pass, then LRU), with an equal LCP going to the
+    // older slot and the overwritten slot always saved to the prompt cache
+    int32_t pick_extend = server_slot_pick_extend_env();
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;

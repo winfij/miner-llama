@@ -376,6 +376,14 @@ void server_prompt_cache::update() {
 // server_slot_sched
 //
 
+int32_t server_slot_pick_extend_env() {
+    static const int32_t n = [] {
+        const char * env = getenv("LLAMA_SLOT_PICK_EXTEND");
+        return env ? std::max(0, atoi(env)) : 0;
+    }();
+    return n;
+}
+
 static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
@@ -432,8 +440,48 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // #102: with a shared system prompt the similarity pass sends every conversation to one slot and LRU moves a
+    // conversation's back-to-back turns to the other slot (rig 2026-11-22, session.txt:343-344). With the switch on,
+    // the slot the task extends goes first, then an empty slot (the LRU pick below sorts empty slots first)
+    const bool pick_ext = pick_extend > 0 && task.id_slot == -1;
+
+    bool skip_sim = false;
+
+    if (pick_ext) {
+        size_t lcp_best = 0;
+
+        for (const auto & slot : slots) {
+            const auto & tokens = slot.prompt->tokens;
+
+            if (slot.is_processing || lora_should_clear_cache(slot.prompt->lora, lora)) {
+                continue;
+            }
+
+            if (tokens.empty()) {
+                skip_sim = true;
+                continue;
+            }
+
+            const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+
+            SLT_INF(slot, "pick extend: lcp = %zu of %zu cached, task %zu\n", lcp_len, tokens.size(), task.tokens.size());
+
+            if (lcp_len > lcp_best && lcp_len + pick_extend >= tokens.size()) {
+                lcp_best = lcp_len;
+
+                ret = &slot;
+            }
+        }
+
+        if (ret != nullptr) {
+            SLT_INF(*ret, "selected slot by extension, lcp = %zu\n", lcp_best);
+
+            return { ret->id, false };
+        }
+    }
+
     // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
+    if (slot_prompt_similarity != 0.0f && !skip_sim) {
         float f_sim_best = 0;
 
         for (const auto & slot : slots) {
@@ -467,8 +515,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
 
+            // #102: with the switch on an equal LCP goes to the older slot, so a new conversation does not evict the
+            // conversation on the lowest slot id (the parent) every time
+            const bool older_tie = pick_ext && ret != nullptr && f_sim_cur == f_sim_best && slot.t_last_used < ret->t_last_used;
+
             // select the current slot if the criteria match
-            if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
+            if ((f_sim_cur > f_sim_best || older_tie) && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
 
                 ret = &slot;
@@ -484,7 +536,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // #102: with the switch on the task does not extend this slot, so it would lose a conversation's tail:
+            // saved whatever f_keep (the rig's early re-reads were unsaved overwrites at f_keep ~0.67)
+            if (f_keep < 0.5f || pick_ext) {
                 update_cache = true;
             }
         }

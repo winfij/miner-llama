@@ -558,6 +558,183 @@ static void test_server_prompt_cache_hold(testing & t) {
     }
 }
 
+// #102: LLAMA_SLOT_PICK_EXTEND, slot selection when conversations share a system prompt
+static void test_server_slot_pick_extend(testing & t) {
+    // tokens 1..n_sys are the shared system prompt; a conversation's own tokens start at its base
+    const int n_sys = 30;
+    auto conv = [&](llama_token base, int n_own) {
+        llama_tokens toks;
+        for (int i = 1; i <= n_sys; i++) {
+            toks.push_back(i);
+        }
+        for (int i = 0; i < n_own; i++) {
+            toks.push_back(base + i);
+        }
+        return toks;
+    };
+    auto make_prompt = [](const llama_tokens & toks) {
+        server_prompt res;
+        res.tokens = server_tokens(toks, false);
+        return res;
+    };
+    auto make_task = [](const llama_tokens & toks, server_task_type type = SERVER_TASK_TYPE_COMPLETION) {
+        server_task task(type);
+        task.tokens = server_tokens(toks, false);
+        return task;
+    };
+    auto plus = [](llama_tokens toks, int n, llama_token base = 9000) {
+        for (int i = 0; i < n; i++) {
+            toks.push_back(base + i);
+        }
+        return toks;
+    };
+    const std::vector<common_adapter_lora_info> lora;
+
+    const llama_tokens a = conv(1000, 20); // 50 tokens, f_keep 0.6 for a request that shares only the system prompt
+    const llama_tokens b = conv(2000, 20);
+    const llama_tokens c = conv(3000, 20);
+
+    server_slot_sched off;
+    off.slot_prompt_similarity = 0.1f;
+    off.pick_extend = 0;
+
+    server_slot_sched on = off;
+    on.pick_extend = 1;
+
+    server_prompt p_empty;
+    server_prompt p_a = make_prompt(a);
+    server_prompt p_b = make_prompt(b);
+
+    // B's first turn, A on slot 0, slot 1 empty
+    {
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 10, &p_a },
+            { 1, nullptr, false, -1, &p_empty },
+        };
+        const auto task = make_task(plus(conv(2000, 20), 5));
+
+        const auto plan_off = off.select(slots, task, lora);
+        t.assert_equal("off: the shared prefix takes B to A's slot (today)", 0, plan_off.id_slot);
+
+        const auto plan_on = on.select(slots, task, lora);
+        t.assert_equal("on: B goes to the empty slot", 1, plan_on.id_slot);
+        t.assert_true("on: an empty slot looks in the RAM cache", plan_on.update_cache);
+    }
+
+    // A's next turn, A on slot 0 (used last), B on slot 1
+    {
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 20, &p_a },
+            { 1, nullptr, false, 10, &p_b },
+        };
+        const auto task = make_task(plus(a, 40));
+
+        server_slot_sched lru_off = off;
+        lru_off.slot_prompt_similarity = 0.0f;
+        t.assert_equal("off, -sps 0: a back-to-back turn moves to the LRU slot (today)", 1, lru_off.select(slots, task, lora).id_slot);
+
+        server_slot_sched lru_on = on;
+        lru_on.slot_prompt_similarity = 0.0f;
+        const auto plan_lru = lru_on.select(slots, task, lora);
+        t.assert_equal("on, -sps 0: the extended slot wins over LRU", 0, plan_lru.id_slot);
+        t.assert_true("on: an extended slot keeps its state, no save", !plan_lru.update_cache);
+
+        const auto plan_on = on.select(slots, task, lora);
+        t.assert_equal("on: A stays on its slot", 0, plan_on.id_slot);
+        t.assert_true("on: no save", !plan_on.update_cache);
+    }
+
+    // several slots extended: the longest wins
+    {
+        server_prompt p_short = make_prompt(conv(1000, 5));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 20, &p_short },
+            { 1, nullptr, false, 10, &p_a },
+        };
+        t.assert_equal("on: the longest extended slot wins", 1, on.select(slots, make_task(plus(a, 10)), lora).id_slot);
+    }
+
+    // the tail tolerance: the cached tokens may differ from the request in their last pick_extend tokens
+    {
+        llama_tokens a_tail1 = a; a_tail1.back() = 7777;
+        llama_tokens a_tail2 = a_tail1; a_tail2[a_tail2.size() - 2] = 7778;
+        server_prompt p_tail1 = make_prompt(a_tail1);
+        server_prompt p_tail2 = make_prompt(a_tail2);
+        const auto task = make_task(plus(a, 10));
+
+        const std::vector<server_slot_info> slots1 = {
+            { 0, nullptr, false, 10, &p_b },
+            { 1, nullptr, false, 20, &p_tail1 },
+            { 2, nullptr, false, -1, &p_empty },
+        };
+        const auto plan1 = on.select(slots1, task, lora);
+        t.assert_equal("on: a 1-token tail mismatch still extends", 1, plan1.id_slot);
+        t.assert_true("on: tail mismatch: no save", !plan1.update_cache);
+
+        const std::vector<server_slot_info> slots2 = {
+            { 0, nullptr, false, 10, &p_b },
+            { 1, nullptr, false, 20, &p_tail2 },
+            { 2, nullptr, false, -1, &p_empty },
+        };
+        t.assert_equal("on, tolerance 1: a 2-token tail mismatch does not extend, the empty slot wins", 2,
+                       on.select(slots2, task, lora).id_slot);
+
+        server_slot_sched on2 = on;
+        on2.pick_extend = 2;
+        t.assert_equal("on, tolerance 2: a 2-token tail mismatch extends", 1, on2.select(slots2, task, lora).id_slot);
+    }
+
+    // a third conversation, no slot extended and none empty: equal LCP goes to the least recently used slot, saved
+    {
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 20, &p_a },
+            { 1, nullptr, false, 10, &p_b },
+        };
+        const auto task = make_task(plus(c, 5));
+
+        t.assert_equal("off: an LCP tie goes to the lowest slot id (today)", 0, off.select(slots, task, lora).id_slot);
+        t.assert_true("off: f_keep 0.6, not saved (today)", !off.select(slots, task, lora).update_cache);
+
+        const auto plan_on = on.select(slots, task, lora);
+        t.assert_equal("on: an LCP tie goes to the older slot", 1, plan_on.id_slot);
+        t.assert_true("on: the overwritten slot is saved whatever f_keep", plan_on.update_cache);
+    }
+
+    // a retried (truncated) conversation: its own slot keeps the longest prefix, so it stays there
+    {
+        server_prompt p_a_long = make_prompt(plus(a, 40));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 20, &p_a_long },
+            { 1, nullptr, false, 10, &p_b },
+        };
+        const auto task = make_task(plus(plus(a, 30), 5, 8000)); // keeps 80 of 90 cached tokens
+        const auto plan_on = on.select(slots, task, lora);
+        t.assert_equal("on: a retry stays on its own slot (LCP-best)", 0, plan_on.id_slot);
+        t.assert_true("on: a retry saves the slot first", plan_on.update_cache);
+    }
+
+    // busy slots, id_slot pinning and stateless tasks are as today
+    {
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, true,  20, &p_a },
+            { 1, nullptr, false, 10, &p_b },
+            { 2, nullptr, false, -1, &p_empty },
+        };
+        t.assert_equal("on: a busy extended slot is skipped", 2, on.select(slots, make_task(plus(a, 10)), lora).id_slot);
+
+        const std::vector<server_slot_info> idle = {
+            { 0, nullptr, false, 20, &p_a },
+            { 1, nullptr, false, 10, &p_b },
+        };
+        auto pinned = make_task(plus(a, 10));
+        pinned.id_slot = 1;
+        t.assert_equal("on: id_slot pins the slot", 1, on.select(idle, pinned, lora).id_slot);
+
+        const auto plan_emb = on.select(slots, make_task(plus(b, 5), SERVER_TASK_TYPE_EMBEDDING), lora);
+        t.assert_true("on: a stateless task never updates the cache", !plan_emb.update_cache);
+    }
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1236,6 +1413,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_prompt_cache_hold", test_server_prompt_cache_hold);
+    t.test("server_slot_pick_extend", test_server_slot_pick_extend);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_queue_yield", test_server_queue_yield);
     t.test("decision_escape", test_decision_escape);
