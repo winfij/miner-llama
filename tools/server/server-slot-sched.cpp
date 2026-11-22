@@ -96,13 +96,15 @@ size_t server_prompt_cache::n_tokens() const {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+    // first check if the current state is contained fully in the cache, the held entry (#47) included
+    for (const auto * list : { &states, &held }) {
+        for (auto it = list->begin(); it != list->end(); ++it) {
+            const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
+            if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+                SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+                return nullptr;
+            }
         }
     }
 
@@ -130,6 +132,24 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (size_held + state_size_new > limit_size) {
             SRV_WRN(" - prompt state size %.3f MiB does not fit beside the held entry (%.3f MiB, limit %.3f MiB), skipping\n",
                     state_size_new / (1024.0 * 1024.0), size_held / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            return nullptr;
+        }
+    }
+
+    // #47, token limit: update() pops from states only, so held + new tokens above its bound would pop the new entry
+    // itself after the copy (--cache-ram -1: limit_size 0, the bound is limit_tokens, n_ctx)
+    if (limit_tokens > 0 && !held.empty()) {
+        size_t n_held = 0;
+        for (const auto & state : held) {
+            n_held += state.prompt.n_tokens();
+        }
+        // the bound update() uses
+        const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
+        const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
+
+        if (n_held + prompt.n_tokens() > limit_tokens_cur) {
+            SRV_WRN(" - prompt of %d tokens does not fit beside the held entry (%zu tokens, token limit %zu), skipping\n",
+                    (int) prompt.n_tokens(), n_held, limit_tokens_cur);
             return nullptr;
         }
     }

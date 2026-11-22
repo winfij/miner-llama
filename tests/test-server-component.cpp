@@ -464,6 +464,7 @@ static void test_server_prompt_cache_hold(testing & t) {
     cache.limit_size = 1500;
     cache.update();
     t.assert_equal("update: A still held", (size_t) 1, cache.held.size());
+    t.assert_true("update: C and D drained, the held entry alone fits", cache.states.empty());
 
     // the retry's search finds the held entry
     {
@@ -498,6 +499,37 @@ static void test_server_prompt_cache_hold(testing & t) {
         has_a = has_a || first_token(s) == 100;
     }
     t.assert_true("consumed A is not in states", !has_a);
+
+    // no byte limit (--cache-ram -1), a token limit: held tokens count against it, update() would pop the new save
+    {
+        server_prompt_cache tc(-1, 20);
+        t.assert_true("tokens: alloc A", tc.alloc(make_prompt(100), 1000, 0) != nullptr);
+        t.assert_true("tokens: alloc B", tc.alloc(make_prompt(200), 1000, 0) != nullptr);
+        tc.hold(tc.states.begin());
+
+        // 8 held + 14 new > 20: refused before B is dropped or anything is copied
+        llama_tokens big;
+        for (llama_token i = 0; i < 14; i++) {
+            big.push_back(300 + i);
+        }
+        server_prompt big_prompt;
+        big_prompt.tokens = server_tokens(big, false);
+        t.assert_true("tokens: too large beside the held entry, refused", tc.alloc(big_prompt, 1000, 0) == nullptr);
+        t.assert_equal("tokens: the refusal drops nothing", (size_t) 1, tc.states.size());
+        t.assert_equal("tokens: A still held", (size_t) 1, tc.held.size());
+
+        // a save that fits beside the held entry is still taken
+        t.assert_true("tokens: alloc C fits", tc.alloc(make_prompt(400), 1000, 0) != nullptr);
+
+        // a prompt fully contained in the held entry is not saved twice
+        llama_tokens part;
+        for (llama_token i = 0; i < 4; i++) {
+            part.push_back(100 + i);
+        }
+        server_prompt part_prompt;
+        part_prompt.tokens = server_tokens(part, false);
+        t.assert_true("held: contained prompt not saved again", tc.alloc(part_prompt, 1000, 0) == nullptr);
+    }
 }
 
 static void test_lora_helpers(testing & t) {
