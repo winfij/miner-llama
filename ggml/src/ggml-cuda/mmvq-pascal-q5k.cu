@@ -50,6 +50,8 @@
 //     sums are still the one-token kernel's. At K = 2560 and 8 tokens the activations take 25.8 KB, beside 4 warps'
 //     weight staging (5 at 5 and 6 tokens); K = 6144 fits only 5 tokens, at 1 warp, which is left to the k-column kernel
 //     with the rest unless _Q5K_MT_NW=1 asks for one warp (C809).
+//   - 2 to 4 tokens whose whole staging holds no warp (GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT=1, TODO #86 (b): Qwen3.8-27B
+//     ffn_down, K = 17408): K tiles, mmvq-pascal-dmt.cu's scheme with Q5_K's step (mul_mat_vec_q5_K_pascal_mt_kt below).
 
 #define Q5KMT_NW_MAX   6                    // warps per block at R = 1, at most (3 at R = 2)
 #define Q5KMT_MAX_COLS 4                    // tokens with GGML_CUDA_MMVQ_PASCAL_Q5K_MT
@@ -471,6 +473,323 @@ static void q5kmt_launch(const q5kmt_args & p, const dim3 grid, const dim3 block
     }
 }
 
+// K tiles (GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT, TODO #86 (b)): mmvq-pascal-dmt.cu's K-tile kernel (DMT_KT, C728) with Q5_K's
+// step, for the 2 to 4 tokens whose whole staging holds no warp of the kernel above. Qwen3.8-27B's ffn_down has K = 17408
+// (68 super-blocks, L = 4 lanes per row, 17 iterations): whole staging takes 45,152 B at 2 tokens, 0 warps beside it
+// (one warp's staging is 5,632 B), while one token keeps 4 warps (23,392 B). There the k-column kernel ran the 22 Q5_K
+// tensors at 4 tokens in 15.86 group-ms against 6.66 at one (NOTES "rig-ab", K5).
+//   - The block stages one iteration's activations at a time (a K tile: L super-block positions of every token), and
+//     its warps step through the tiles together: warp w takes Q5KMT_KT_M warp row blocks, (c NW + w) M + m in the
+//     block's round c; for each tile t the block stages tile t, then each warp adds iteration t of its M row blocks;
+//     after the last tile the warps add their lanes' sums and write their rows.
+//   - Each lane adds its super-blocks t L + sl in the order t = 0, 1, ... with q5kmt_superblock<NT, 1>, the activations
+//     in the layout and with the values the kernel above stages ((d8, S) per sub-block and token, the int8 words as they
+//     come), and the lanes' sums are added with the same xor shuffles, the row written by lane 0 of its group: so each
+//     token's sums are the one-token kernel's, bit for bit, as above at R = 1.
+//   - The tile comes in with coalesced 128-bit loads into a raw buffer (each token's block_q8_1 run), then is converted
+//     into the tile; the next tile's loads are issued into registers before the current tile's products. Two barriers a
+//     tile. No register prefetch of the weights (_Q5K_MT_PF does not apply: 11 128-bit units a lane and row, and the
+//     one-token-sum kernel above is faster without it on a P106, R75).
+//   - Shared memory at 4 tokens, L = 4, 6 warps: tile 4 x 260 x 4 = 4,160 B of int8 words plus 4 x 66 x 4 = 1,056 B of
+//     (d8, S) = 5,216 B, raw tile 4 x 288 x 4 = 4,608 B, weight staging 6 x 8 x 704 = 33,792 B: 43,616 B, under 48 KB,
+//     so 2 blocks of 6 warps a SM. A thread loads at most Q5KMT_KT_EU units of the raw tile ahead: 4 x 72 = 288 units
+//     against 4 x 192 = 768.
+//   - Only R = 1 (the default) and only where q5kmt_nw is 0, so nothing the kernel above runs moves.
+
+#define Q5KMT_KT_NW_MAX 6 // warps per block, at most
+#define Q5KMT_KT_EU     4 // 16-byte units of the raw tile a thread loads ahead, at most
+#define Q5KMT_KT_M      2 // warp row blocks per warp and round (DMT_KT_M's default, C808)
+
+template <int NT>
+__launch_bounds__(Q5KMT_KT_NW_MAX*WARP_SIZE, 2)
+static __global__ void mul_mat_vec_q5_K_pascal_mt_kt(const q5kmt_args p, const int ngrp, const int raw_off,
+                                                     const int fault) {
+    constexpr int M  = Q5KMT_KT_M;
+    constexpr int QW = q5kmt_q_words<NT>();
+    constexpr int DW = q5kmt_ds_words<NT>();
+    constexpr int EU = Q5KMT_KT_EU;
+    extern __shared__ uint4 q5kmt_sm[];
+    uint32_t * aq  = (uint32_t *) q5kmt_sm;           // the tile: L positions of int8 words, then their (d8, S)
+    float    * ads = (float *) q5kmt_sm + p.ds_off;
+    char     * raw = (char *) q5kmt_sm + raw_off;     // the tile's block_q8_1 run of each token
+
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int nw   = blockDim.y;
+    const int tid  = wid * WARP_SIZE + lane;
+    const int nth  = nw * WARP_SIZE;
+
+    const int lpr_log2 = p.lpr_log2;
+    const int lpr      = 1 << lpr_log2;
+    const int sl       = lane & (lpr - 1);
+    const int grp      = lane >> lpr_log2;
+    const int gpw      = WARP_SIZE >> lpr_log2;
+    const int seg      = Q5KMT_SB << lpr_log2;
+    const int tbytes   = 288 << lpr_log2;             // bytes of a token's raw tile: L x 8 blocks of 36 bytes
+    const int tunits   = 18 << lpr_log2;              // its 16-byte units
+    const int nru      = NT * tunits;
+    const int nel      = NT << (lpr_log2 + 3);        // activation blocks of a tile
+    char * smw = (char *) q5kmt_sm + p.stage_off + wid * p.wstage + grp * p.gstride;
+    const char * const sws[1] = { smw + sl * Q5KMT_SB };
+
+    // the raw tile t of every token into registers (with GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT_FAULT=1 the next tile, a fault
+    // for the checks), and from there into shared memory
+    uint4 ru[EU];
+    const auto load_raw = [&](const int t) {
+        const int ts = fault ? (t + 1 == p.niter ? 0 : t + 1) : t;
+#pragma unroll
+        for (int k = 0; k < EU; ++k) {
+            const int u = tid + k * nth;
+            if (u < nru) {
+                int j = 0; // the token: u / tunits
+#pragma unroll
+                for (int jj = 1; jj < NT; ++jj) {
+                    j += u >= jj * tunits;
+                }
+                ru[k] = __ldg((const uint4 *) (p.vy + j * p.col_bytes_y + ts * tbytes) + (u - j * tunits));
+            }
+        }
+    };
+    const auto store_raw = [&]() {
+#pragma unroll
+        for (int k = 0; k < EU; ++k) {
+            const int u = tid + k * nth;
+            if (u < nru) {
+                ((uint4 *) raw)[u] = ru[k];
+            }
+        }
+    };
+    // the raw tile into the tile, as the kernel above stages each block (position sbl, sub-block s, token j)
+    const auto convert = [&]() {
+        for (int e = tid; e < nel; e += nth) {
+            const int sbl = e & (lpr - 1);
+            const int s   = (e >> lpr_log2) & 7;
+            const int j   = e >> (lpr_log2 + 3);
+            const uint32_t * src = (const uint32_t *) (raw + j * tbytes + ((sbl << 3) + s) * (int) sizeof(block_q8_1));
+            uint32_t w[9];
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                w[k] = src[k];
+            }
+            int sum = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                sum = ggml_cuda_dp4a(0x01010101, (int) w[1 + k], sum);
+            }
+            const float d8 = mmvqp_h2f_lo(w[0]);
+            const float S  = d8 * (float) sum;
+            uint4 * dq = (uint4 *) (aq + sbl * QW + (s*NT + j) * 8);
+            dq[0] = make_uint4(w[1], w[2], w[3], w[4]);
+            dq[1] = make_uint4(w[5], w[6], w[7], w[8]);
+            *(float2 *) (ads + sbl * DW + (s*NT + j) * 2) = make_float2(d8, S);
+        }
+    };
+
+    // the lane group's row in row block m of round c (clamped, so that the staging reads valid rows; their results are
+    // not written)
+    const auto row_ptr = [&](const int c, const int m) {
+        return p.vx + (int64_t) min(((c * nw + wid) * M + m) * gpw + grp, p.nrows - 1) * p.row_bytes;
+    };
+
+    ggml_cuda_pdl_sync();
+
+    int c = blockIdx.x;
+    load_raw(0);
+
+    float acc[M][NT];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            acc[m][j] = 0.0f;
+        }
+    }
+
+    while (true) {
+        for (int t = 0; t < p.niter; ++t) {
+            // tile t: every warp is done with tile t - 1 when it stores its part of the raw tile
+            store_raw();
+            __syncthreads();
+            convert();
+            __syncthreads();
+            if (t + 1 < p.niter) {
+                load_raw(t + 1);
+            } else if (c + (int) gridDim.x < ngrp) {
+                load_raw(0);
+            }
+
+#pragma unroll 1
+            for (int m = 0; m < M; ++m) {
+                // the segment of row block m at iteration t into the warp's staging buffer (11 L units: every lane has
+                // all Q5KMT_NU of its units)
+                uint4 * dsm = (uint4 *) smw;
+                const uint4 * src = (const uint4 *) (row_ptr(c, m) + t * seg);
+#pragma unroll
+                for (int k = 0; k < Q5KMT_NU; ++k) {
+                    dsm[sl + (k << lpr_log2)] = __ldg(src + sl + (k << lpr_log2));
+                }
+                __syncwarp();
+
+                // row block m's sums are acc[0]; after the step they go last, so that acc is in order after M steps
+                float a[1][NT];
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    a[0][j] = acc[0][j];
+                }
+                q5kmt_superblock<NT, 1>(sws, aq + sl * QW, ads + sl * DW, a);
+#pragma unroll
+                for (int i = 0; i < M - 1; ++i) {
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        acc[i][j] = acc[i + 1][j];
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    acc[M - 1][j] = a[0][j];
+                }
+                __syncwarp();
+            }
+        }
+
+        // the round's rows: the lanes' sums added as above, written by the group's first lane
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+#pragma unroll
+                for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+                    if (off < lpr) {
+                        acc[m][j] += __shfl_xor_sync(0xFFFFFFFF, acc[m][j], off, WARP_SIZE);
+                    }
+                }
+            }
+            const int row = ((c * nw + wid) * M + m) * gpw + grp;
+            if (sl == 0 && row < p.nrows) {
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    p.dst[j * p.stride_col_dst + row] = acc[m][j];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                acc[m][j] = 0.0f;
+            }
+        }
+        c += gridDim.x;
+        if (c >= ngrp) {
+            break;
+        }
+    }
+}
+
+// GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT=1 (TODO #86 (b)): the K tiles above for the 2 to 4 tokens whose whole staging holds no
+// warp of the kernel above (Qwen3.8-27B ffn_down, K = 17408), at R = 1; 0 (default) off, those go to the k-column kernel
+// as before. Only with GGML_CUDA_MMVQ_PASCAL_Q5K_MT on.
+static int q5kmt_kt_mode() {
+    static const int mode = q5kmt_env("GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT", 0);
+    return mode;
+}
+
+// GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT_FAULT=1: the K tiles stage tile t + 1 (wrapping) where they add iteration t, a check
+// that must fail every product they take
+static int q5kmt_kt_fault() {
+    static const int fault = q5kmt_env("GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT_FAULT", 0) == 1 ? 1 : 0;
+    return fault;
+}
+
+// The warps per block of the K tiles for nt tokens and nsb super-blocks per row where they take the product, else 0:
+// only with _Q5K_MT_KT=1, at 2 to 4 tokens, at R = 1, where q5kmt_nw is 0; at most Q5KMT_KT_NW_MAX, fewer where the
+// block's shared memory (tile, raw tile, warps' staging) would pass 48 KB, none where the threads can't load a raw tile
+// ahead in Q5KMT_KT_EU units each.
+static int q5kmt_kt_nw(const int nt, const int nsb) {
+    if (q5kmt_kt_mode() != 1 || nt < 2 || nt > Q5KMT_MAX_COLS || q5kmt_r(nt) != 1 || q5kmt_nw(nt, nsb) != 0) {
+        return 0;
+    }
+    const int lpr_log2 = q5kmt_lpr_log2(nsb);
+    const int tile     = q5kmt_act_bytes(nt, 1 << lpr_log2);
+    const int raw      = nt * (288 << lpr_log2);
+    const int ws       = q5kmt_wstage(1, lpr_log2);
+    int nw = Q5KMT_KT_NW_MAX;
+    while (nw > 0 && tile + raw + nw * ws > Q5KMT_SMEM_MAX) {
+        nw--;
+    }
+    if (nw == 0 || nt * (18 << lpr_log2) > Q5KMT_KT_EU * nw * WARP_SIZE) {
+        return 0;
+    }
+    return nw;
+}
+
+template <int NT>
+static int q5kmt_kt_blocks_regs(const int nw) {
+    // resident blocks per SM that the kernel's registers allow, per block size, queried once
+    static int cache[Q5KMT_KT_NW_MAX + 1] = {};
+    if (cache[nw] == 0) {
+        int n = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, mul_mat_vec_q5_K_pascal_mt_kt<NT>, nw * WARP_SIZE, 0) !=
+                cudaSuccess) {
+            (void) cudaGetLastError();
+            n = 1;
+        }
+        cache[nw] = std::max(n, 1);
+    }
+    return cache[nw];
+}
+
+template <int NT>
+static void q5kmt_kt_launch(const q5kmt_args & p, const int ngrp, const int raw_off, const int fault, const int nw,
+                            const int smem, cudaStream_t stream) {
+    // a persistent grid, as many blocks as the SMs hold at once by registers and shared memory, at most one per round
+    const int nsm  = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    const int bps  = std::max(1, std::min(q5kmt_kt_blocks_regs<NT>(nw), 96 * 1024 / smem));
+    const int nblk = std::min(ngrp, nsm * bps);
+    mul_mat_vec_q5_K_pascal_mt_kt<NT><<<dim3(nblk, 1, 1), dim3(WARP_SIZE, nw, 1), smem, stream>>>(
+        p, ngrp, raw_off, fault);
+}
+
+// Launches the K tiles where q5kmt_kt_nw takes the product; false (nothing launched) otherwise, and where the raw tiles'
+// 16-byte loads would be misaligned
+static bool q5kmt_kt(const void * vx, const void * vy, float * dst, const int nt, const int nsb, const int64_t nrows,
+                     const int64_t row_bytes, const int64_t col_bytes_y, const int64_t stride_col_dst,
+                     cudaStream_t stream) {
+    const int nw = q5kmt_kt_nw(nt, nsb);
+    if (nw == 0 || (uintptr_t) vy % 16 != 0 || col_bytes_y % 16 != 0) {
+        return false;
+    }
+
+    q5kmt_args p;
+    p.vx             = (const char *) vx;
+    p.vy             = (const char *) vy;
+    p.dst            = dst;
+    p.nrows          = (int) nrows;
+    p.row_bytes      = (int) row_bytes;
+    p.nsb            = nsb;
+    p.lpr_log2       = q5kmt_lpr_log2(nsb);
+    p.niter          = nsb >> p.lpr_log2;
+    const int gpw    = WARP_SIZE >> p.lpr_log2; // rows per warp row block
+    p.nwrb           = (int) ((nrows + gpw - 1) / gpw);
+    p.col_bytes_y    = (int) col_bytes_y;
+    p.stride_col_dst = (int) stride_col_dst;
+    p.ds_off         = (1 << p.lpr_log2) * (64 * nt + 4);
+    const int tile    = q5kmt_act_bytes(nt, 1 << p.lpr_log2);
+    const int raw     = nt * (288 << p.lpr_log2);
+    const int raw_off = tile;
+    p.stage_off      = tile + raw;
+    p.wstage         = q5kmt_wstage(1, p.lpr_log2);
+    p.gstride        = q5kmt_gstride(1, p.lpr_log2);
+    const int smem   = p.stage_off + nw * p.wstage;
+    const int ngrp   = (p.nwrb + nw * Q5KMT_KT_M - 1) / (nw * Q5KMT_KT_M);
+    const int fault  = q5kmt_kt_fault();
+
+    switch (nt) {
+        case 2:  q5kmt_kt_launch<2>(p, ngrp, raw_off, fault, nw, smem, stream); break;
+        case 3:  q5kmt_kt_launch<3>(p, ngrp, raw_off, fault, nw, smem, stream); break;
+        default: q5kmt_kt_launch<4>(p, ngrp, raw_off, fault, nw, smem, stream); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 } // namespace
 
 bool ggml_cuda_mmvq_pascal_q5k_mt_takes(const int64_t K, const int64_t nrows, const int64_t ncols, const int64_t row_bytes,
@@ -488,6 +807,10 @@ bool ggml_cuda_mmvq_pascal_q5k_mt_takes(const int64_t K, const int64_t nrows, co
         return false;
     }
     const int nw = q5kmt_nw((int) ncols, (int) (K / QK_K));
+    // _Q5K_MT_KT=1 (TODO #86 (b)): 2 to 4 tokens that whole staging cannot hold even one warp of go to the K tiles (R = 1)
+    if (ncols >= 2 && ncols <= Q5KMT_MAX_COLS && nw == 0 && q5kmt_kt_nw((int) ncols, (int) (K / QK_K)) > 0) {
+        return true;
+    }
     // 5 to 8 tokens: a block of one warp only where _Q5K_MT_NW=1 asks for it (C809, Q1415: on a P106 2560 x 6144 at 5
     // tokens took 520.89 and 519.46 us at one warp a block, 309.21 and 308.22 where this kernel left it, R120b), until
     // C794's K tiles take them
@@ -510,6 +833,12 @@ bool ggml_cuda_mmvq_pascal_q5k_mt(const void * vx, const void * vy, float * dst,
     const int nsb = (int) (K / QK_K);
     const int r   = q5kmt_r(nt);
     const int nw  = q5kmt_nw(nt, nsb);
+    // nw == 0: _takes took this product for the K tiles (_Q5K_MT_KT=1); where they decline (activations not 16-byte
+    // aligned) the kernel below has no warp to run it with (2048 / (nw * WARP_SIZE) would divide by zero), so the next
+    // kernel gets it
+    if (nw == 0) {
+        return q5kmt_kt(vx, vy, dst, nt, nsb, nrows, row_bytes, col_bytes_y, stride_col_dst, stream);
+    }
 
     q5kmt_args p;
     p.vx             = (const char *) vx;
