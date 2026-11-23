@@ -2691,6 +2691,10 @@ private:
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
 
+        // #102: slot pick by extension, 0 is off
+        slot_sched.pick_extend = server_slot_pick_extend_env();
+        SRV_INF("LLAMA_SLOT_PICK_EXTEND: pick_extend = %d\n", slot_sched.pick_extend);
+
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
         {
