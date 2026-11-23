@@ -125,6 +125,50 @@ template <> struct ftp_piece<GGML_TYPE_Q8_0> {
     }
 };
 
+// Q4_0 (V only, with Q8_0 K at head 256, TODO #67): blocks of 18 bytes (an F16 scale, 16 bytes of nibbles), so as with
+// Q8_0 a row's fields are only 2-byte aligned. As dequantize_q4_0: element j < 16 of a block is qs[j] & 0xF, element
+// j + 16 is qs[j] >> 4, the value (q - 8)*d. 8 dimensions (dim0 % 8 == 0) are 8 bytes of qs, low or high nibbles.
+// load only issues the aligned 32-bit loads and keeps the raw words; quants() and store decode (see ftp_tpiece below),
+// so ftp_tpiece<Q4_0> is this piece unchanged.
+template <> struct ftp_piece<GGML_TYPE_Q4_0> {
+    int w0, w1, w2; // the aligned words holding the 8 bytes of nibbles
+    int wd;         // the aligned word holding the scale
+    int sh;         // bit 0: the bytes start 2 bytes into w0; bit 1: the scale is the word's upper half; bit 2: high nibbles
+
+    static __device__ __forceinline__ void load(ftp_piece & p, const char * row, const int dim0) {
+        const int b = dim0/QK4_0;
+        const int j = dim0 % QK4_0;
+        const char * pq = row + b*int(sizeof(block_q4_0)) + int(sizeof(ggml_half)) + (j % (QK4_0/2));
+        const int    oq = (int) ((uintptr_t) pq & 2);
+        const int  * wq = (const int *) (pq - oq);
+        p.w0 = __ldg(wq + 0);
+        p.w1 = __ldg(wq + 1);
+        p.w2 = oq ? __ldg(wq + 2) : 0;
+        const char * pd = row + b*int(sizeof(block_q4_0));
+        const int    od = (int) ((uintptr_t) pd & 2);
+        p.wd = __ldg((const int *) (pd - od));
+        p.sh = (oq ? 1 : 0) | (od ? 2 : 0) | (j >= QK4_0/2 ? 4 : 0);
+    }
+    // the 8 quants as signed int8 (q - 8) in q0/q1, as ftp_piece<Q8_0> holds them, and the scale
+    static __device__ __forceinline__ void quants(const ftp_piece & p, int & q0, int & q1, float & d) {
+        unsigned u0 = (unsigned) ((p.sh & 1) ? __funnelshift_r(p.w0, p.w1, 16) : p.w0);
+        unsigned u1 = (unsigned) ((p.sh & 1) ? __funnelshift_r(p.w1, p.w2, 16) : p.w1);
+        if (p.sh & 4) {
+            u0 >>= 4;
+            u1 >>= 4;
+        }
+        // per-byte subtraction: no borrow from one nibble's byte into the next
+        q0 = (int) __vsub4(u0 & 0x0F0F0F0Fu, 0x08080808u);
+        q1 = (int) __vsub4(u1 & 0x0F0F0F0Fu, 0x08080808u);
+        d  = __half2float(__ushort_as_half((unsigned short) ((p.sh & 2) ? p.wd >> 16 : p.wd)));
+    }
+    static __device__ __forceinline__ void store(const ftp_piece & p, float * dst) {
+        ftp_piece<GGML_TYPE_Q8_0> q;
+        quants(p, q.q0, q.q1, q.d);
+        ftp_piece<GGML_TYPE_Q8_0>::store(q, dst);
+    }
+};
+
 // The tile kernel's pieces: load only issues the global loads, store decodes. The kernel loads a chunk ahead and stores
 // it after the next barrier, so anything in load that consumes the loaded words waits out the whole memory latency on
 // every chunk. ftp_piece<Q8_0>::load shifts the words into place right away (first use 5-11 instructions after the
@@ -691,7 +735,8 @@ static __global__ void flash_attn_tile_pascal(
 #endif // FLASH_ATTN_AVAILABLE
 }
 
-// The one-token decode kernel (GGML_CUDA_FATTN_DEC_PASCAL=N: up to N query rows), head 256, Q8_0 K and V, the 8-head GQA group per block.
+// The one-token decode kernel (GGML_CUDA_FATTN_DEC_PASCAL=N: up to N query rows), head 256, Q8_0 K and V (or Q4_0 V
+// at 6 heads), the 8-head GQA group per block.
 // The tile kernel above spends ~1.3 ms per 104k-key layer on its own barriers and staging even with no K/V loads, so
 // here every warp walks its own 32-key slices with no block barrier in the loop: each lane owns 8 head dimensions
 // (lane*8..+7, inside Q8_0 block lane/4), Q is quantized to int8 per 32 dimensions as the stock vector kernel does for
@@ -716,7 +761,21 @@ static __device__ __forceinline__ void fdp_load(fdp_piece & p, const char * row,
     p.d  = t.d;
 }
 
-template <int D, bool skip, int NH = FTP_NCOLS2>
+// V rows: Q8_0 as K, or Q4_0 (with Q8_0 K, TODO #67) expanded to the same 8 signed int8 + scale, so the output loop
+// is the same for both
+template <ggml_type type_V>
+static __device__ __forceinline__ void fdp_load_V(fdp_piece & p, const char * row, const int dim0) {
+    if constexpr (type_V == GGML_TYPE_Q8_0) {
+        fdp_load(p, row, dim0);
+    } else {
+        static_assert(type_V == GGML_TYPE_Q4_0, "Q8_0 or Q4_0 V");
+        ftp_piece<GGML_TYPE_Q4_0> t;
+        ftp_piece<GGML_TYPE_Q4_0>::load(t, row, dim0);
+        ftp_piece<GGML_TYPE_Q4_0>::quants(t, p.q0, p.q1, p.d);
+    }
+}
+
+template <int D, bool skip, int NH = FTP_NCOLS2, ggml_type type_V = GGML_TYPE_Q8_0>
 __launch_bounds__(FDP_NWARPS*WARP_SIZE, 3)
 static __global__ void flash_attn_dec_pascal(
         const char * Q_ptr,
@@ -867,7 +926,7 @@ static __global__ void flash_attn_dec_pascal(
             } else {
 #pragma unroll
                 for (int j = 0; j < FDP_KB; ++j) {
-                    fdp_load(nx[j], V_t + int64_t(j)*nb21, dim0);
+                    fdp_load_V<type_V>(nx[j], V_t + int64_t(j)*nb21, dim0);
                 }
             }
             const unsigned mw[4] = {mcu.x, mcu.y, mcu.z, mcu.w}; // no address of mcu: that put it on the stack
@@ -970,7 +1029,7 @@ static __global__ void flash_attn_dec_pascal(
             if (kb + 1 < FDP_KW/FDP_KB) {
 #pragma unroll
                 for (int j = 0; j < FDP_KB; ++j) {
-                    fdp_load(nx[j], V_t + int64_t((kb + 1)*FDP_KB + j)*nb21, dim0);
+                    fdp_load_V<type_V>(nx[j], V_t + int64_t((kb + 1)*FDP_KB + j)*nb21, dim0);
                 }
             }
 #pragma unroll
@@ -1221,16 +1280,20 @@ bool ggml_cuda_fattn_tile_pascal_supported(const int device, const ggml_tensor *
     }
     const bool f16  = K->type == GGML_TYPE_F16  && V->type == GGML_TYPE_F16;
     const bool q8_0 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
-    if (!f16 && !q8_0) {
+    // Q8_0 K / Q4_0 V (TODO #67): head 256 at a GQA group that is not a multiple of 8 only (the G = 2 tile kernel and
+    // the 6-head decode kernel; the 8-head instances are not compiled for it)
+    const bool q8v4 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && D == 256;
+    if (!f16 && !q8_0 && !q8v4) {
         return false;
     }
     if (K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0 ||
             !((Q->ne[2]/K->ne[2]) % FTP_NCOLS2 == 0 || (ftp_gqa() && D == 256 && (Q->ne[2]/K->ne[2]) % FTP_NCOLS2_G2 == 0)) ||
+            (q8v4 && (Q->ne[2]/K->ne[2]) % FTP_NCOLS2 == 0) ||
             V->ne[1] != K->ne[1] || V->ne[2] != K->ne[2] || K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
         return false;
     }
     // whole key tiles: the KV length is padded to FATTN_KQ_STRIDE
-    if (K->ne[1] % FATTN_KQ_STRIDE != 0 || Q->ne[1] < ftp_min_tokens(q8_0)) {
+    if (K->ne[1] % FATTN_KQ_STRIDE != 0 || Q->ne[1] < ftp_min_tokens(q8_0 || q8v4)) {
         return false;
     }
     if (max_bias != 0.0f || logit_softcap != 0.0f) {
@@ -1243,7 +1306,7 @@ bool ggml_cuda_fattn_tile_pascal_supported(const int device, const ggml_tensor *
     if (sinks && (sinks->type != GGML_TYPE_F32 || ggml_nelements(sinks) < Q->ne[2])) {
         return false;
     }
-    // the query as float4, F16 K/V rows as 16-byte loads, Q8_0 rows as 4-byte loads, the output as float4
+    // the query as float4, F16 K/V rows as 16-byte loads, Q8_0 and Q4_0 rows as 4-byte loads, the output as float4
     if (Q->nb[0] != sizeof(float) || !ftp_strides_aligned(Q, 16) || !ftp_strides_aligned(K, f16 ? 16 : 4) ||
             !ftp_strides_aligned(V, f16 ? 16 : 4) || !ggml_is_contiguous(dst) || !ftp_aligned(dst->data, 16)) {
         return false;
@@ -1265,7 +1328,9 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
     }
 
     const ggml_tensor * K = dst->src[1];
-    const bool q8_0 = K->type == GGML_TYPE_Q8_0;
+    // every launch is keyed on (K, V): Q8_0 K with a Q4_0 V must not take the Q8_0/Q8_0 instances
+    const bool q8v4 = K->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q4_0;
+    const bool q8_0 = K->type == GGML_TYPE_Q8_0 && !q8v4;
     const int  gqa  = (int) (dst->src[0]->ne[2] / K->ne[2]);
     const bool g8   = gqa % FTP_NCOLS2 == 0; // otherwise GGML_CUDA_FATTN_PASCAL_GQA, head 256, a multiple of 2
     if (!g8) {
@@ -1281,8 +1346,22 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
     {
         const ggml_tensor * Q    = dst->src[0];
         const ggml_tensor * mask = dst->src[3];
-        if (q8_0 && Q->ne[0] == 256 && Q->ne[1] <= fdp_max_rows() && dst->src[4] == nullptr && (g8 || gqa % FDP_NH_6 == 0) &&
+        if ((q8_0 || q8v4) && Q->ne[0] == 256 && Q->ne[1] <= fdp_max_rows() && dst->src[4] == nullptr && (g8 || gqa % FDP_NH_6 == 0) &&
                 ftp_aligned(mask->data, 16) && mask->nb[1] % 16 == 0 && mask->nb[3] % 16 == 0) {
+            if (q8v4) {
+                // WARN, not INFO: the server prints library WARN lines, so this marks the route in a server log
+                static bool logged_dec_v4 = false;
+                if (!logged_dec_v4) {
+                    logged_dec_v4 = true;
+                    GGML_LOG_WARN("%s: compute-6.1 decode attention: q8_0 K / q4_0 V, up to %d rows\n", __func__, fdp_max_rows());
+                }
+                // q8v4 is never g8 (ggml_cuda_fattn_tile_pascal_supported)
+                launch_fattn<256, 1, FDP_NH_6>(ctx, dst,
+                    fdp_skip() ? flash_attn_dec_pascal<256, true, FDP_NH_6, GGML_TYPE_Q4_0> :
+                                 flash_attn_dec_pascal<256, false, FDP_NH_6, GGML_TYPE_Q4_0>,
+                    FDP_NWARPS, 0, FDP_T, false, false, false, false, WARP_SIZE);
+                return true;
+            }
             static bool logged_dec = false;
             if (!logged_dec) {
                 logged_dec = true;
@@ -1305,7 +1384,7 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
     // one log line per head size and cache type, so a run shows that the kernel took the prompts
     static bool logged[2][2] = {{false, false}, {false, false}};
     const int D = (int) dst->src[0]->ne[0];
-    if (!logged[D == 256][q8_0]) {
+    if (!q8v4 && !logged[D == 256][q8_0]) { // q8v4 logs its own WARN line below
         logged[D == 256][q8_0] = true;
         GGML_LOG_INFO("%s: compute-6.1 prompt attention kernel: head %d, %s K/V%s, %s scores (GGML_CUDA_FATTN_TILE_PASCAL=0 turns it off)\n",
             __func__, D, ggml_type_name(K->type), q8_0 && ftp_lds() ? " decoded at store" : "",
@@ -1335,7 +1414,21 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
         case 256:
             if (!g8) {
                 constexpr int G = FTP_NCOLS2_G2;
-                if (q8_0 && ftp_kdp()) {
+                if (q8v4) {
+                    static bool logged_v4 = false;
+                    if (!logged_v4) {
+                        logged_v4 = true;
+                        GGML_LOG_WARN("%s: compute-6.1 prompt attention: q8_0 K / q4_0 V, %s\n", __func__,
+                            ftp_kdp() ? "kdp" : ftp_lds() ? "lds" : "plain");
+                    }
+                    if (ftp_kdp()) {
+                        ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, true, true, G>(ctx, dst);
+                    } else if (ftp_lds()) {
+                        ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, true, false, G>(ctx, dst);
+                    } else {
+                        ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, false, false, false, G>(ctx, dst);
+                    }
+                } else if (q8_0 && ftp_kdp()) {
                     ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true, true, G>(ctx, dst);
                 } else if (q8_0 && ftp_lds()) {
                     ftp_launch<256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true, false, G>(ctx, dst);
