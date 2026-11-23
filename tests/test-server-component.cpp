@@ -679,7 +679,7 @@ static void test_server_slot_pick_extend(testing & t) {
         // review H1: not an extension, but its LCP (48) runs 18 past slot 0's (30): its own slot keeps it
         const auto plan2 = on.select(slots2, task, lora);
         t.assert_equal("on, tolerance 1: a 2-token tail mismatch does not extend, its own slot keeps it", 1, plan2.id_slot);
-        t.assert_true("on, tolerance 1: own slot at f_keep 0.96, no save", !plan2.update_cache);
+        t.assert_true("on, tolerance 1: own slot at f_keep 0.96 is saved too (a wrong own must stay cheap)", plan2.update_cache);
 
         server_slot_sched on2 = on;
         on2.pick_extend = 2;
@@ -713,7 +713,7 @@ static void test_server_slot_pick_extend(testing & t) {
         const auto plan_on = on.select(slots, task, lora);
         t.assert_equal("on: a retry stays on its own slot (LCP-best)", 0, plan_on.id_slot);
         // re-review M-1: the similarity pass always saves under the switch (the lead test is only a heuristic), so a
-        // true retry costs one RAM save; the own branch (an empty slot exists) below still does not force one
+        // true retry costs one RAM save; the own branch (an empty slot exists) below saves too
         t.assert_true("on: a retry in the similarity pass is saved (f_keep 0.89)", plan_on.update_cache);
 
         // review H1: an empty slot must not take the retry away from its own slot (it would re-read it in full)
@@ -724,7 +724,7 @@ static void test_server_slot_pick_extend(testing & t) {
         };
         const auto plan_e = on.select(slots_e, task, lora);
         t.assert_equal("on, empty slot 2: a retry still stays on its own slot", 0, plan_e.id_slot);
-        t.assert_true("on, empty slot 2: a retry on its own slot does not force a save", !plan_e.update_cache);
+        t.assert_true("on, empty slot 2: a retry on its own slot is saved (one RAM save)", plan_e.update_cache);
 
         // a new conversation shares only the system prompt with both slots: the empty slot still wins
         t.assert_equal("on, empty slot 2: a new conversation takes the empty slot", 2,
@@ -744,6 +744,22 @@ static void test_server_slot_pick_extend(testing & t) {
         const auto plan = on.select(slots, make_task(plus(plus(sib_base, 20, 6500), 5)), lora); // LCP 50 vs 30, f_keep 0.71
         t.assert_equal("on: a sibling's turn lands on the sibling's slot (LCP-best)", 0, plan.id_slot);
         t.assert_true("on: the sibling's slot is saved at f_keep 0.71 though it leads by 20", plan.update_cache);
+    }
+
+    // s4 (review of s3, Medium): -np 3 with one slot empty; sibling 2 leads sibling 1's slot by 20 tokens, so the own
+    // branch takes it at f_keep 0.71. It must be saved, or the siblings ping-pong on one slot while a slot idles
+    {
+        const llama_tokens sib_base = conv(500, 20);
+        server_prompt p_sib1 = make_prompt(plus(sib_base, 20, 6000));
+        server_prompt p_parent = make_prompt(a);
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 10, &p_sib1 },
+            { 1, nullptr, false, 20, &p_parent },
+            { 2, nullptr, false, -1, &p_empty },
+        };
+        const auto plan = on.select(slots, make_task(plus(plus(sib_base, 20, 6500), 5)), lora);
+        t.assert_equal("on, empty slot: sibling 2 takes sibling 1's slot through the own branch", 0, plan.id_slot);
+        t.assert_true("on, empty slot: the own branch saves the sibling's slot at f_keep 0.71", plan.update_cache);
     }
 
     // re-review L-3: the own branch of an embedding (stateless) task never saves; a completion at the same LCP does
