@@ -29,7 +29,9 @@
 // GGML_CUDA_MMVQ_PASCAL_DMT_KT (C728, with _DMT on, at R = 1): 0 (default) off; 1 the same products and sums with the
 // activations staged one K tile (one iteration of the lanes) at a time, which the block's warps step through together,
 // for Q4_K's 4-token products where staging them whole leaves at most 3 warps a block (C808: at Flash-Next's widths
-// K = 6144, ssm_out and attn_output; the only tile case faster on a P106); 2 wherever the tiles fit. _KT_NW=n: warps
+// K = 6144, ssm_out and attn_output; the only tile case faster on a P106); 2 wherever the tiles fit; 3 (TODO #86) the
+// 2 to 4 tokens whose whole staging holds no warp: Qwen3.8-27B ffn_down, K = 17408 (IQ4_XS's 3 and 4 tokens, Q4_K's
+// 2 to 4; IQ4_XS's 2 tokens there keep one warp of whole staging). _KT_NW=n: warps
 // per block at most (1 to 6); _KT_M: row blocks per warp and round, 2 (default since C808) or 1; _KT_FAULT=1 stages the
 // wrong tile (a fault for the checks).
 
