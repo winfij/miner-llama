@@ -15954,29 +15954,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // head 256 at GQA 6 on 4 KV heads (Qwen3.8-27B full attention) and GQA 2: with GGML_CUDA_FATTN_PASCAL_GQA=1 the Pascal
     // tile kernel takes these at 2 heads x 8 tokens per block, and its decode kernel GQA 6 at 1-4 rows with 6 heads per
-    // block; odd batches leave a block's last token partial, nr3 = 2 checks the sequence index
-    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+    // block; odd batches leave a block's last token partial, nr3 = 2 checks the sequence index.
+    // Q8_0 K with Q4_0 V (TODO #67): the same shapes; the tile kernel (G = 2) and the 6-head decode kernel read the Q4_0
+    // V directly (filter with "type_K=q8_0,type_V=q4_0": the upstream head-256 q4_0/q4_0 cases also match "type_V=q4_0")
+    const std::pair<ggml_type, ggml_type> gqa6_types[] = {
+        { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { GGML_TYPE_F16, GGML_TYPE_F16 }, { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 } };
+    for (const auto & [type_K, type_V] : gqa6_types) {
         for (int64_t kv : { 512, 4096 }) {
             for (int64_t nb : { 1, 2, 3, 4, 9, 33, 128 }) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
-                                                                type_KV, type_KV, {0, 2, 1, 3}));
+                                                                type_K, type_V, {0, 2, 1, 3}));
             }
         }
         for (int64_t nb : { 1, 33 }) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 2}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
-                                                            type_KV, type_KV, {0, 2, 1, 3}));
+                                                            type_K, type_V, {0, 2, 1, 3}));
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {2, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
-                                                            type_KV, type_KV, {0, 2, 1, 3}));
+                                                            type_K, type_V, {0, 2, 1, 3}));
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, nb, true, true, 0, 0, GGML_PREC_F32,
-                                                            type_KV, type_KV, {0, 2, 1, 3}));
+                                                            type_K, type_V, {0, 2, 1, 3}));
         }
         for (int64_t nb : { 1, 4 }) {
             test_cases.emplace_back(new test_flash_attn_ext_idle_seq(256, 256, 4, {6, 1}, 2048, nb, true, false, 0, 0,
-                                                                     GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+                                                                     GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}));
         }
         // GQA 12: two 6-head decode blocks per KV head
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32,
-                                                        type_KV, type_KV, {0, 2, 1, 3}));
+                                                        type_K, type_V, {0, 2, 1, 3}));
     }
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
