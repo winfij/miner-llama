@@ -712,8 +712,9 @@ static void test_server_slot_pick_extend(testing & t) {
         const auto task = make_task(plus(plus(a, 30), 5, 8000)); // keeps 80 of 90 cached tokens
         const auto plan_on = on.select(slots, task, lora);
         t.assert_equal("on: a retry stays on its own slot (LCP-best)", 0, plan_on.id_slot);
-        // review M1: its LCP runs 50 tokens past the 30 it shares with slot 1, so the slot is its own: no forced save
-        t.assert_true("on: a retry on its own slot does not force a save", !plan_on.update_cache);
+        // re-review M-1: the similarity pass always saves under the switch (the lead test is only a heuristic), so a
+        // true retry costs one RAM save; the own branch (an empty slot exists) below still does not force one
+        t.assert_true("on: a retry in the similarity pass is saved (f_keep 0.89)", plan_on.update_cache);
 
         // review H1: an empty slot must not take the retry away from its own slot (it would re-read it in full)
         const std::vector<server_slot_info> slots_e = {
@@ -728,6 +729,54 @@ static void test_server_slot_pick_extend(testing & t) {
         // a new conversation shares only the system prompt with both slots: the empty slot still wins
         t.assert_equal("on, empty slot 2: a new conversation takes the empty slot", 2,
                        on.select(slots_e, make_task(plus(c, 5)), lora).id_slot);
+    }
+
+    // re-review M-1: two sibling subagents share more than the parent's prompt (an agent-type system prompt); the lead
+    // test calls the sibling's slot "own", but it holds another conversation and must still be saved at f_keep >= 0.5
+    {
+        const llama_tokens sib_base = conv(500, 20);                        // system prompt + 20 shared tokens
+        server_prompt p_sib1 = make_prompt(plus(sib_base, 20, 6000));       // 70 tokens
+        server_prompt p_parent = make_prompt(a);
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 10, &p_sib1 },
+            { 1, nullptr, false, 20, &p_parent },
+        };
+        const auto plan = on.select(slots, make_task(plus(plus(sib_base, 20, 6500), 5)), lora); // LCP 50 vs 30, f_keep 0.71
+        t.assert_equal("on: a sibling's turn lands on the sibling's slot (LCP-best)", 0, plan.id_slot);
+        t.assert_true("on: the sibling's slot is saved at f_keep 0.71 though it leads by 20", plan.update_cache);
+    }
+
+    // re-review L-3: the own branch of an embedding (stateless) task never saves; a completion at the same LCP does
+    {
+        server_prompt p_big = make_prompt(conv(1000, 100)); // 130 tokens, the task keeps 50 (f_keep 0.38)
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 20, &p_big },
+            { 1, nullptr, false, 10, &p_b },
+            { 2, nullptr, false, -1, &p_empty },
+        };
+        const llama_tokens toks = plus(conv(1000, 20), 5, 8000);
+        const auto plan_c = on.select(slots, make_task(toks), lora);
+        t.assert_equal("on: own branch, a completion retry stays on its slot", 0, plan_c.id_slot);
+        t.assert_true("on: own branch, a completion retry at f_keep 0.38 is saved", plan_c.update_cache);
+
+        const auto plan_emb = on.select(slots, make_task(toks, SERVER_TASK_TYPE_EMBEDDING), lora);
+        t.assert_equal("on: own branch, an embedding retry stays on its slot", 0, plan_emb.id_slot);
+        t.assert_true("on: own branch, an embedding retry is not saved", !plan_emb.update_cache);
+    }
+
+    // re-review L-3: the lead boundary: 15 tokens past the other slots' LCP is not own, 16 is
+    {
+        server_prompt p_x = make_prompt(conv(1000, 40));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 20, &p_x },
+            { 1, nullptr, false, 10, &p_b },
+            { 2, nullptr, false, -1, &p_empty },
+        };
+        // slot 1 shares the 30 system tokens: LCP 45 is a lead of 15, LCP 46 a lead of 16
+        t.assert_equal("on: a lead of 15 is not own, the empty slot wins", 2,
+                       on.select(slots, make_task(plus(conv(1000, 15), 5, 8000)), lora).id_slot);
+        t.assert_equal("on: a lead of 16 is own, the slot stays", 0,
+                       on.select(slots, make_task(plus(conv(1000, 16), 5, 8000)), lora).id_slot);
     }
 
     // review M1: a different conversation on the LCP-best slot is still saved at f_keep >= 0.5 (s1's fix): its LCP
