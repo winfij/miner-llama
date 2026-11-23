@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 //
 // server_prompt
@@ -376,6 +377,60 @@ void server_prompt_cache::update() {
 // server_slot_sched
 //
 
+int32_t server_slot_pick_extend_parse(const char * env) {
+    if (env == nullptr || *env == '\0') {
+        return 0;
+    }
+
+    char * end = nullptr;
+    const long n = strtol(env, &end, 10);
+
+    // not a whole number, or not positive: off
+    if (end == env || *end != '\0' || n <= 0) {
+        return 0;
+    }
+
+    return (int32_t) std::min<long>(n, SLOT_PICK_EXTEND_MAX);
+}
+
+int32_t server_slot_pick_extend_env() {
+    static const int32_t n = server_slot_pick_extend_parse(getenv("LLAMA_SLOT_PICK_EXTEND"));
+    return n;
+}
+
+// #102 review: a slot whose LCP with the task runs at least this many tokens past the task's LCP with every other
+// non-empty slot is taken to hold the task's own conversation (a retry, an edit, an aborted turn). Two different
+// conversations share the system prompt plus the template's few user-header tokens, so their LCPs tie or nearly tie.
+// Re-review M-1: this is a heuristic, not proof. It finds the slot that shares the most with the task, which is not
+// always the task's conversation: sibling subagents whose prompts share more than the parent's (an agent-type system
+// prompt, long common first messages) lead each other's slot by more than this. So a wrong "own" must stay cheap: the
+// own branch below always saves the slot it takes (a true retry pays one RAM save), so a wrong pick never overwrites
+// another conversation unsaved, and the similarity pass never relies on it
+static constexpr size_t PICK_OWN_LEAD = 16;
+
+// the longest LCP of the task with a non-empty slot other than `except`; -1 when there is none: the shared prefix is
+// then unknown. Re-review L-4: a busy slot counts on purpose; skipping it would lower the shared-prefix estimate and
+// let a stranger's idle slot look like the task's own
+static int64_t lcp_others(const std::vector<server_slot_info> & slots, const server_task & task, const server_slot_info * except) {
+    int64_t res = -1;
+
+    for (const auto & slot : slots) {
+        if (&slot == except || slot.prompt->tokens.empty()) {
+            continue;
+        }
+
+        res = std::max(res, (int64_t) slot.prompt->tokens.get_common_prefix(task.tokens));
+    }
+
+    return res;
+}
+
+static bool is_own_slot(const std::vector<server_slot_info> & slots, const server_task & task, const server_slot_info * slot, size_t lcp_len) {
+    const int64_t lcp_other = lcp_others(slots, task, slot);
+
+    return lcp_other >= 0 && (int64_t) lcp_len >= lcp_other + (int64_t) PICK_OWN_LEAD;
+}
+
 static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
@@ -432,8 +487,91 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // #102: with a shared system prompt the similarity pass sends every conversation to one slot and LRU moves a
+    // conversation's back-to-back turns to the other slot (rig 2026-11-22, session.txt:343-344). With the switch on,
+    // the slot the task extends goes first, then the task's own slot when it is a retry (review H1), then an empty
+    // slot (the LRU pick below sorts empty slots first)
+    const bool pick_ext = pick_extend > 0 && task.id_slot == -1;
+
+    bool skip_sim = false;
+
+    if (pick_ext) {
+        // #102 review M2: the tolerance covers the reply's last sampled token (end of turn), which the slot never
+        // caches; clamped so that another conversation's slot is never counted as extended and overwritten unsaved
+        const size_t n_tail = std::min(pick_extend, SLOT_PICK_EXTEND_MAX);
+
+        size_t lcp_best = 0;
+
+        // the idle slot with the longest LCP that the task does not extend (an equal LCP: the older slot)
+        const server_slot_info * near = nullptr;
+        size_t lcp_near = 0;
+
+        bool has_empty = false;
+
+        for (const auto & slot : slots) {
+            const auto & tokens = slot.prompt->tokens;
+
+            if (slot.is_processing) {
+                continue;
+            }
+
+            // an empty slot loses nothing to a lora change, so it counts as empty whatever its lora config
+            if (tokens.empty()) {
+                has_empty = true;
+                continue;
+            }
+
+            if (lora_should_clear_cache(slot.prompt->lora, lora)) {
+                continue;
+            }
+
+            const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+
+            SLT_TRC(slot, "pick extend: lcp = %zu of %zu cached, task %zu\n", lcp_len, tokens.size(), task.tokens.size());
+
+            if (lcp_len + n_tail >= tokens.size()) {
+                if (lcp_len > lcp_best) {
+                    lcp_best = lcp_len;
+
+                    ret = &slot;
+                }
+            } else if (lcp_len > lcp_near || (near != nullptr && lcp_len == lcp_near && slot.t_last_used < near->t_last_used)) {
+                lcp_near = lcp_len;
+
+                near = &slot;
+            }
+        }
+
+        // the one INF line per pick, kept short for the rig log, which wraps at ~98 characters: lcp/cached/task
+        if (ret != nullptr) {
+            SLT_INF(*ret, "selected slot by ext %zu/%zu/%zu\n", lcp_best, ret->prompt->tokens.size(), task.tokens.size());
+
+            return { ret->id, false };
+        }
+
+        if (has_empty) {
+            // #102 review H1: a retry, an edit or an aborted turn extends no slot, but its LCP runs past the shared
+            // prefix on its own slot; an empty slot would re-read it in full and split the conversation. It stays,
+            // and its slot is always saved (a stateless task excepted), as in the similarity pass. With no other
+            // non-empty slot the shared prefix is unknown, a new conversation looks the same, and the empty slot wins.
+            // Re-review L-1: so this cannot fire at -np 2: the other slot is the empty one, no other non-empty slot
+            // exists, and the pick falls to the similarity pass, i.e. the accepted limit
+            if (near != nullptr && is_own_slot(slots, task, near, lcp_near)) {
+                ret = near;
+
+                SLT_INF(*ret, "selected slot by own %zu/%zu/%zu\n", lcp_near, ret->prompt->tokens.size(), task.tokens.size());
+
+                update_cache = !task.is_stateless();
+
+                return { ret->id, update_cache };
+            }
+
+            skip_sim = true;
+        }
+    }
+
     // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
+    if (slot_prompt_similarity != 0.0f && !skip_sim) {
         float f_sim_best = 0;
 
         for (const auto & slot : slots) {
@@ -467,8 +605,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
 
+            // #102: with the switch on an equal LCP goes to the older slot, so a new conversation does not evict the
+            // conversation on the lowest slot id (the parent) every time
+            const bool older_tie = pick_ext && ret != nullptr && f_sim_cur == f_sim_best && slot.t_last_used < ret->t_last_used;
+
             // select the current slot if the criteria match
-            if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
+            if ((f_sim_cur > f_sim_best || older_tie) && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
 
                 ret = &slot;
@@ -484,7 +626,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // #102: with the switch on the task does not extend this slot, so the slot is saved whatever f_keep (the
+            // rig's early re-reads were unsaved overwrites at f_keep ~0.67, where the shared system prompt alone keeps
+            // more than half). Re-review M-1: no "own conversation" exemption here, is_own_slot is a heuristic that
+            // sibling subagents defeat; a true retry costs one RAM save instead
+            if (f_keep < 0.5f || pick_ext) {
                 update_cache = true;
             }
         }
