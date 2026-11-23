@@ -18,6 +18,12 @@
 // default the most; fewer where the block's shared memory would pass 48 KB). The kernels follow GGML_CUDA_MMVQ_PASCAL
 // (0 off, 2 any NVIDIA GPU) and GGML_CUDA_MMVQ_PASCAL_SKIP=q5_K, as the one-token kernel does.
 //
+// GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT (TODO #86 (b), with _Q5K_MT on): 0 (default) off; 1 K tiles (mmvq-pascal-dmt.cu's
+// DMT_KT scheme, Q5_K's step) for the 2 to 4 tokens whose whole staging holds no warp, at R = 1: Qwen3.8-27B ffn_down,
+// K = 17408, 2 to 4 tokens (one token there keeps 4 warps of whole staging). Each token's sums are still the one-token
+// kernel's; nothing the whole-staging kernel runs moves. GGML_CUDA_MMVQ_PASCAL_Q5K_MT_KT_FAULT=1: a check that must
+// fail, the tiles stage tile t + 1 where they add iteration t.
+//
 // GGML_CUDA_MMVQ_PASCAL_Q5K_1R (C767, Q1348): 0 (default) off, one-token Q5_K products go to the one-token kernel as
 // before; 1 the same kernel takes the plain one-token products too (the output layer of a plain decode step and of
 // the draft's full-head passes), each result the one-token kernel's bit for bit, with the settings above (_MT_R,
