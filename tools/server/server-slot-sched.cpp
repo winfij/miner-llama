@@ -399,12 +399,17 @@ int32_t server_slot_pick_extend_env() {
 }
 
 // #102 review: a slot whose LCP with the task runs at least this many tokens past the task's LCP with every other
-// non-empty slot holds the task's own conversation (a retry, an edit, an aborted turn). Two different conversations
-// share the system prompt plus the template's few user-header tokens, so their LCPs tie or nearly tie
+// non-empty slot is taken to hold the task's own conversation (a retry, an edit, an aborted turn). Two different
+// conversations share the system prompt plus the template's few user-header tokens, so their LCPs tie or nearly tie.
+// Re-review M-1: this is a heuristic, not proof. It finds the slot that shares the most with the task, which is not
+// always the task's conversation: sibling subagents whose prompts share more than the parent's (an agent-type system
+// prompt, long common first messages) lead each other's slot by more than this. So a wrong "own" must stay cheap: the
+// own branch below saves the slot only past f_keep < 0.5, and the similarity pass never relies on it
 static constexpr size_t PICK_OWN_LEAD = 16;
 
 // the longest LCP of the task with a non-empty slot other than `except`; -1 when there is none: the shared prefix is
-// then unknown
+// then unknown. Re-review L-4: a busy slot counts on purpose; skipping it would lower the shared-prefix estimate and
+// let a stranger's idle slot look like the task's own
 static int64_t lcp_others(const std::vector<server_slot_info> & slots, const server_task & task, const server_slot_info * except) {
     int64_t res = -1;
 
@@ -547,7 +552,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // #102 review H1: a retry, an edit or an aborted turn extends no slot, but its LCP runs past the shared
             // prefix on its own slot; an empty slot would re-read it in full and split the conversation. It stays,
             // and its slot is saved only if it loses more than half (f_keep < 0.5, as upstream). With no other
-            // non-empty slot the shared prefix is unknown, a new conversation looks the same, and the empty slot wins
+            // non-empty slot the shared prefix is unknown, a new conversation looks the same, and the empty slot wins.
+            // Re-review L-1: so this cannot fire at -np 2: the other slot is the empty one, no other non-empty slot
+            // exists, and the pick falls to the similarity pass, i.e. the accepted limit
             if (near != nullptr && is_own_slot(slots, task, near, lcp_near)) {
                 ret = near;
 
@@ -618,14 +625,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            // #102: with the switch on the task does not extend this slot. Another conversation's slot is saved
-            // whatever f_keep (the rig's early re-reads were unsaved overwrites at f_keep ~0.67, where the shared
-            // system prompt alone keeps more than half); the task's own slot (review M1: its LCP runs past the
-            // other slots') only at f_keep < 0.5, so a retry does not push other states out of the RAM cache
-            const bool other_conv = pick_ext &&
-                !is_own_slot(slots, task, ret, ret->prompt->tokens.get_common_prefix(task.tokens));
+            // #102: with the switch on the task does not extend this slot, so the slot is saved whatever f_keep (the
+            // rig's early re-reads were unsaved overwrites at f_keep ~0.67, where the shared system prompt alone keeps
+            // more than half). Re-review M-1: no "own conversation" exemption here, is_own_slot is a heuristic that
+            // sibling subagents defeat; a true retry costs one RAM save instead
+            const bool force_save = pick_ext;
 
-            if (f_keep < 0.5f || other_conv) {
+            if (f_keep < 0.5f || force_save) {
                 update_cache = true;
             }
         }
