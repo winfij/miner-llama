@@ -164,7 +164,7 @@ struct server_prompt_cache {
 // what the scheduler needs to know about a slot
 struct server_slot_info {
     int id = -1;
-    const server_task * task = nullptr; // only for logging
+    const server_task * task = nullptr; // logging, and a busy slot's size for the pick_extend hold
 
     bool is_processing = false;
     int64_t t_last_used = -1;
@@ -196,9 +196,14 @@ struct server_slot_sched {
 
     // #102, LLAMA_SLOT_PICK_EXTEND=<n> (0 or unset: off, as upstream). On, a task without id_slot goes to the slot it
     // extends (the slot's cached tokens are a prefix of the task's, all but at most their last n; the longest such
-    // slot), else to its own slot when an empty slot is idle (a retry: its LCP runs past every other slot's), else to
-    // an empty slot, else as before (the similarity pass, then LRU), with an equal LCP going to the older slot and
-    // another conversation's slot always saved to the prompt cache. The server sets it from the environment
+    // slot, and only when no other idle slot has a longer LCP), else to its own slot when an empty slot is idle (a
+    // retry: its LCP runs past every other slot's), else to an empty slot. TODO #112 (2026-11-23), with no empty slot:
+    // the idle slot with the best f_sim over -sps (ties: the smaller loss, then the older slot), else the longest LCP
+    // (ties: the older slot); deferred (-1) when another slot is busy and the pick would lose more tokens than the
+    // smallest busy slot holds (prompt or task, see server_slot_info::task), so a release requeues it. The ext, own and
+    // no-empty picks are also deferred when a busy slot's LCP with the task (its cells or its task's prompt) exceeds
+    // the chosen slot's whole size (S17, a concurrent continuation); the empty-slot pick is not (known limit). Another
+    // conversation's slot is always saved to the prompt cache. The server sets it from the environment
     int32_t pick_extend = 0;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
