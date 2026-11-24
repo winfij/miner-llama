@@ -695,13 +695,19 @@ def sc_s3(run):
     run.send("rev2", "rev2", rs + run.toks(n2))
 
 
+# The server picks a slot for a new task only between batches: a request whose prompt is one batch and whose reply
+# is a token or two is released before a task that arrived during its read is ever picked, so a hold is never reached
+# (seen 2026-11-23 in S4b and S17). The first request of a concurrency scenario that tests a hold generates for a while
+GEN = {"n_predict": 24, "ignore_eos": True}
+
+
 def sc_s4(run):
     """Two fresh reviews sent concurrently while the main is idle: R2 must not take the main's slot."""
     new_main(run, first=sz(400))
     rs = sys_rev(run)
     r1 = rs + run.toks(sz(600))
     r2 = rs + run.toks(sz(600))
-    run.send_pair(("rev1", "rev1", r1), ("rev2", "rev2", r2))
+    run.send_pair(("rev1", "rev1", r1, GEN), ("rev2", "rev2", r2))
 
 
 def sc_s4b(run):
@@ -710,7 +716,7 @@ def sc_s4b(run):
     new_main(run, first=sz(400))
     rs = sys_rev(run)
     revs = [(f"rev{i}", f"rev{i}", rs + run.toks(sz(600))) for i in (1, 2, 3)]
-    out = run.send_concurrent(revs)
+    out = run.send_concurrent([revs[0] + (GEN,)] + revs[1:])
     done = [r["_t"][1] for r in out[1:]]
     if done != sorted(done):
         run.problems.append(f"S4b: the held reviews finished out of arrival order (rev2 {done[0]:.3f}, rev3 "
@@ -906,10 +912,7 @@ def sc_s17(run, tiny=True):
         run.send("tiny", "tiny", TEMPLATE + run.toks(sz(360)))
     first = m.next_prompt(run.toks(sz(2000)))  # a long read, so the second arrives while it runs
     second = m.prompt + run.toks(sz(300))
-    # the server picks a slot for a new task only between batches: the first must still be generating after its prompt
-    # batch, or the second is picked after the release and the hold is never reached (seen 2026-11-23: a 1-token reply)
-    gen = {"n_predict": 24, "ignore_eos": True}
-    out = run.send_concurrent([("main", "main3", first, gen), ("main", "main3b", second)], held=True)
+    out = run.send_concurrent([("main", "main3", first, GEN), ("main", "main3b", second)], held=True)
     m.prompt = second + (out[1].get("tokens") or [])
     m.turn("main4", run.toks(run.rand(150, 400)))
 
