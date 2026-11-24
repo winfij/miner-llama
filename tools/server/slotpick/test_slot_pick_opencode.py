@@ -31,6 +31,7 @@ import http.client
 import json
 import os
 import random
+import re
 import socket
 import subprocess
 import tempfile
@@ -201,6 +202,14 @@ class SlotOracle:
         if conv_id == self.main:
             self.prev_main = (list(prompt_tokens), list(reply_tokens))
         return problems
+
+    def evict(self, slot):
+        """The slot's cells were cleared to make room in the unified pool (allowed once a deferred newcomer runs
+        beside an idle main, user decision Q4): it holds nothing, and the main's next turn may re-read once."""
+        self.tokens[slot] = []
+        self.partial[slot] = False
+        if self.owner[slot] == self.main:
+            self.prev_main = None
 
     def abort(self, conv_id, slot, prompt_tokens, label=""):
         """A request the client closed mid-prompt: the slot now holds an unknown prefix of it."""
@@ -835,19 +844,39 @@ def sc_s13(run):
 S15_CTX = max(1024, 256 * int(round(sz(10240) / 256)))
 
 
-def sc_s15(run):
-    """Pool overflow (real traffic, 35B layer 1, 2026-11-23): the main on one slot fills most of the unified pool, and
-    an unrelated prompt that cannot fit beside it arrives while the main's next turn is generating. Pass: the main's
-    turn completes and its slot keeps its cells (the next turn reuses them). The newcomer may fail or wait.
+S15_DEFER = re.compile(r"select: deferred: pool \d+ < \d+ \+ \d+, task (\d+)")
+
+
+def _wait_log(run, pattern, timeout=60):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        hit = pattern.search(run.server.log_text())
+        if hit:
+            return hit
+        time.sleep(0.1)
+    return None
+
+
+def sc_s15(run, mode="strict"):
+    """Pool overflow, the rig shape of 2026-11-23 19:2x (35B layer 1): the main on one slot fills most of the unified
+    pool and is generating; a prompt of the same size with a different system prompt (it shares only the template
+    plus a few tokens with the main) arrives while it generates, and cannot fit beside it even with the main idle.
+    Pass (fix-pool, (a1) admission at dispatch): the main's turn completes on its cells, the newcomer is deferred
+    (the server logs "select: deferred: pool") and starts only after the main's turn ended, never refused. Running it
+    then evicts the idle main as before the fix (user decision Q4): strict (--cache-ram 0) the main's next turn
+    re-reads once; "ram" (--cache-ram 256) the eviction saves the main to the RAM cache and the next turn restores
+    it. "disconnect": the newcomer's client goes away while it is deferred; the task is dropped (cancel_tasks ->
+    cleanup_pending_task erases it from the deferred queue), so it never runs and the main keeps its cells.
     Before this, the pool-overflow case was out of scope (spec 1.3 rule 4); the director added it after the live log."""
     ctx = run.server.ctx
     head = len(TEMPLATE) + sz(600)
     m = new_main(run, first=max(1, int(0.70 * ctx) - head))
-    floor = len(m.prompt) - 1  # main1's cached cells
     m2 = m.next_prompt(run.toks(int(0.06 * ctx)))
     n_gen = int(0.06 * ctx)
-    other = sys_rev(run) + run.toks(int(0.50 * ctx))
-    shape(len(m2) + n_gen + len(other) > ctx, "S15 newcomer fits beside the main")
+    n_share = len(TEMPLATE) + sz(40)
+    other = m2[:n_share] + run.toks(len(m2) - n_share)
+    shape(len(m2) + n_gen + len(other) > ctx, "S15 newcomer fits beside the generating main")
+    shape(len(m2) + n_gen - 1 + len(other) + 4 > ctx, "S15 newcomer fits beside the idle main")
     main_slot = run.oracle.main_slot()
     res = {}
     generating = threading.Event()
@@ -858,9 +887,29 @@ def sc_s15(run):
     t = threading.Thread(target=worker)
     t.start()
     generating.wait(REQ_TIMEOUT)
-    in_flight = t.is_alive()
-    res["new"] = run.post_any(other)
+    if not t.is_alive():
+        run.problems.append("S15: the main's turn ended before the newcomer was sent (shape too small)")
+    if mode == "disconnect":
+        host, port = run.server.url.split("//", 1)[1].rsplit(":", 1)
+        c = http.client.HTTPConnection(host, int(port), timeout=REQ_TIMEOUT)
+        c.request("POST", "/completion", body=json.dumps(run._body(other, stream=True)),
+                  headers={"Content-Type": "application/json"})
+        hit = _wait_log(run, S15_DEFER)
+        try:
+            c.sock.close()
+        finally:
+            c.close()
+        # the cancel must land while the main still generates: after its release the task would launch, and a
+        # cancel mid-prefill would also pass the checks below
+        cancel = re.compile(rf"cancel task, id_task = {hit.group(1)}\b") if hit else None
+        cancelled = cancel is not None and _wait_log(run, cancel, timeout=30) is not None
+        closed_alive = t.is_alive()
+    else:
+        res["new"] = run.post_any(other)
+        hit = S15_DEFER.search(run.server.log_text())
     t.join()
+    if hit is None:
+        run.problems.append("S15: no 'select: deferred: pool' line: the newcomer was not deferred")
     st, r = res["main2"]
     if st == 200:
         run.judge("main", "main2", m2, r)
@@ -870,15 +919,39 @@ def sc_s15(run):
         run.oracle.abort("main", main_slot, m2, label="main2")
         m.prompt = m2
         run.note({"label": "main2", "status": st, "error": r})
+    if mode == "disconnect":
+        if not cancelled:
+            run.problems.append("S15d: no 'cancel task' line for the deferred task")
+        elif not closed_alive:
+            run.problems.append("S15d: the main's turn ended before the deferred task's cancel (shape too small)")
+        run.wait_idle()
+        if "evicting slot" in run.server.log_text():
+            run.problems.append("S15d: a slot was evicted: the dropped task ran")
+        m.turn("main3", run.toks(sz(20)))  # the oracle wants the main's full reuse
+        return
     st, r = res["new"]
-    if st == 200:
-        run.judge("new", "new", other, r, busy={main_slot} if in_flight else ())
-    else:
-        run.note({"label": "new", "status": st, "error": r, "allowed": True})
+    if st != 200:
+        run.problems.append(f"new: status {st}, {r}: the newcomer must wait, never be refused")
+        return
+    run.judge("new", "new", other, r)
+    if res["main2"][0] == 200:
+        tm = r.get("timings") or {}
+        started = r["_t"][1] - ((tm.get("prompt_ms") or 0) + (tm.get("predicted_ms") or 0)) / 1000
+        main_end = res["main2"][1]["_t"][1]
+        run.note({"label": "new-start", "started": round(started, 3), "main2_end": round(main_end, 3)})
+        if started < main_end - 0.25:
+            run.problems.append(f"new: started {main_end - started:.2f} s before the main's turn ended: it "
+                                "prefilled beside the generating main")
+    evicted = re.search(rf"evicting slot {main_slot} with \d+ tokens to make room \(([^,]+),", run.server.log_text())
+    run.note({"label": "evict", "line": evicted.group(0) if evicted else None})
+    if evicted:
+        run.oracle.evict(main_slot)
+    if mode == "ram" and (evicted is None or evicted.group(1) != "saved to the prompt cache"):
+        run.problems.append(f"S15r: the idle main was not saved to the RAM cache ({evicted and evicted.group(0)})")
     resp = m.turn("main3", run.toks(sz(20)))
-    if resp["timings"].get("cache_n", -1) < floor:
-        run.problems.append(f"main3: slot {resp['id_slot']}, cache_n {resp['timings'].get('cache_n')}: the main's "
-                            f"cells are gone (at least {floor} expected)")
+    if mode == "ram" and resp["timings"].get("cache_n", -1) < len(m2):
+        run.problems.append(f"main3: cache_n {resp['timings'].get('cache_n')}: the main did not come back from "
+                            f"the RAM cache (at least {len(m2)} expected)")
 
 
 def sc_s16(run):
@@ -941,10 +1014,8 @@ KNOWN_BAD = {
             "empty slot ('Re-review L-1' in select()); a relaxed own rule would flip this (u1 U-S17 empty)",
     "S14-S6": "S6 with --cache-ram 256: " + _STALE + "; the RAM restore hides the re-read (cache_n above the LCP)",
     "H-S6": "S6 on the hybrid model: " + _STALE + "; B1 re-reads in full (no checkpoint below the shared prefix)",
-    # probe 2026-11-23 at -c 1024: "Context size has been exceeded", both tasks cancelled (the main's in flight),
-    # both slots left with no cells, the main's next turn re-read in full. Left to the fix-pool sub
-    "S15": "pool overflow: the newcomer's prompt overflows the unified pool and the server cancels both tasks, "
-           "the main's in-flight turn included, and the main's cells are lost",
+    # S15 left KNOWN_BAD with fix-pool's (a1) admission at dispatch. Before it (probe 2026-11-23 at -c 1024): "Context
+    # size has been exceeded", both tasks cancelled (the main's in flight), both slots left with no cells
 }
 
 
@@ -992,12 +1063,19 @@ def test_scenario(sid):
     _run(sid, SCENARIOS[sid], MODEL)
 
 
-@pytest.mark.strict
-@pytest.mark.parametrize("sid", [pytest.param("S15", marks=_marks("S15"), id="S15")])
+# S15 (strict), S15d (the deferred newcomer's client disconnects), S15r (--cache-ram 256: the idle main the newcomer
+# evicts goes to the RAM cache and comes back). Same seed, so the three share their token shapes
+S15_ARMS = {"S15": ("strict", 0), "S15d": ("disconnect", 0), "S15r": ("ram", 256)}
+
+
+@pytest.mark.parametrize("sid", [pytest.param(s, marks=_marks(s, pytest.mark.ram if s == "S15r" else pytest.mark.strict),
+                                              id=s) for s in S15_ARMS])
 def test_pool_overflow(sid):
     if URL:
         pytest.skip("S15 needs a small -c: not with SLOTPICK_URL")
-    _run(sid, sc_s15, MODEL, ctx=S15_CTX)
+    mode, cache_ram = S15_ARMS[sid]
+    _run(sid, lambda run: sc_s15(run, mode), MODEL, ctx=S15_CTX, cache_ram=cache_ram, ram=cache_ram > 0,
+         seed=sum(map(ord, "S15")))
 
 
 @pytest.mark.strict

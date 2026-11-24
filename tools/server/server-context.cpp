@@ -3289,6 +3289,52 @@ private:
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }
 
+    // #112 fix-pool (a1), 2026-11-23: a task's generation is reserved this many cells when neither the request nor -n
+    // sets a limit (max_tokens and max_completion_tokens alias n_predict, server-schema.cpp "n_predict"). OpenCode
+    // requests likely carry one: inferred from opencode.jsonc limit.output 8192 and maxOutputTokens in the CLI
+    // bundle, not seen on the wire. So this mainly covers unlimited clients. 1024 is a guess, kept small:
+    // a larger one defers tasks that would fit, and a reply that outgrows it falls to the decode-failure path, as
+    // before this check (the (a2) backstop is a follow-up).
+    static constexpr int32_t SLOT_ADMIT_RESERVE = 1024;
+
+    int32_t admit_reserve(int32_t n_predict) const {
+        const int32_t n = n_predict != -1 ? n_predict : params_base.n_predict;
+        return n >= 0 ? n : SLOT_ADMIT_RESERVE;
+    }
+
+    // #112 fix-pool (a1), 2026-11-23: with -kvu and the slot pick switch on, a task that cannot fit in the unified pool
+    // beside the slots now processing is deferred until a release, instead of launched to overflow the pool. Before,
+    // the launch check compared it with slot.n_ctx, the whole pool, so it passed; its prefill then overflowed the pool
+    // beside a generating main, try_clear_idle_slots() found no idle slot, and "Context size has been exceeded"
+    // cancelled every processing slot and cleared its cells (e2e S15, the rig's 35B layer 1 at 2026-11-23 19:2x).
+    // Never a refusal (user decision Q4): with nothing processing the task runs, and an idle slot that is in its way is
+    // evicted by try_clear_idle_slots() as before, saved to the RAM cache when there is one. A deferred task whose
+    // client goes away is dropped from the deferred queue by the cancel (server_queue::cleanup_pending_task).
+    bool admit_defer(const server_task & task) const {
+        if (!params_base.kv_unified || slot_sched.pick_extend <= 0) {
+            return false;
+        }
+        int32_t held = 0;
+        bool busy = false;
+        for (const auto & s : slots) {
+            if (!s.is_processing() || !s.task) {
+                continue;
+            }
+            // a generating slot's cells hold its prompt and what it generated so far, plus what it may still add
+            const int32_t rem = s.n_remaining();
+            held += std::max((int32_t) s.prompt.n_tokens(), s.task->n_tokens()) + (rem >= 0 ? rem : SLOT_ADMIT_RESERVE);
+            busy = true;
+        }
+        const int32_t need = task.n_tokens() + (task.need_sampling() ? admit_reserve(task.params.n_predict) : 0);
+        const int32_t pool = (int32_t) llama_n_ctx(ctx_tgt);
+        if (!busy || need + held <= pool) {
+            return false;
+        }
+        // one short line (the rig log wraps at ~98 columns) that a "select:" grep finds: pool < need + held
+        SRV_INF("select: deferred: pool %d < %d + %d, task %d\n", pool, need, held, task.id);
+        return true;
+    }
+
     // return true if at least one slot has been cleared
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
@@ -5025,6 +5071,12 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    // #112 fix-pool (a1): no room in the unified pool beside the processing slots, wait for a release
+                    if (admit_defer(task)) {
                         queue_tasks.defer(std::move(task));
                         break;
                     }
