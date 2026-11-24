@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <regex>
 #include <string>
 #include <thread>
@@ -893,6 +894,189 @@ static void test_server_slot_pick_extend(testing & t) {
     }
 }
 
+// TODO #112 (slot-pick-robust): scenarios of the select() pick under OpenCode-shaped traffic. Each asserts the CORRECT
+// pick (the live main conversation is never overwritten by a request that is not the main). A scenario named here fails
+// on the unchanged rule, so it asserts instead that the pick is still the wrong one (strict xfail): the fix removes the
+// name, and a silent change of the rule is caught both ways
+static const std::set<std::string> SLOT_PICK_KNOWN_BAD = {
+    "U-S6 stale",                // no empty slot, so the similarity pass takes A's slot (f_sim 0.671) over the stale one
+    "U-S4 concurrent",           // the only idle slot is main's: LRU takes it, nothing defers the task
+    "U-S3 back-to-back sps 0.0", // similarity pass off: LRU, main is the older slot
+    "U-S3 back-to-back sps 0.5", // f_sim 0.118 is under 0.5: LRU, main is the older slot
+    "U-S7 big review sps 0.0",
+    "U-S7 big review sps 0.1",   // f_sim 0.091 is under 0.1: LRU, main is the older slot
+    "U-S7 big review sps 0.5",
+    "U-S9 shared sys",           // the review matches main (600) as well as R1: f_sim 0.286 on main, a tie, main wins
+};
+
+static void test_server_slot_pick_opencode(testing & t) {
+    // token ids: a prefix is a run of ids from its base, so two prefixes share tokens only when their bases are equal
+    auto seq = [](llama_token base, int n) {
+        llama_tokens toks;
+        for (int i = 0; i < n; i++) {
+            toks.push_back(base + i);
+        }
+        return toks;
+    };
+    auto cat = [](llama_tokens a, const llama_tokens & b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    auto make_prompt = [](const llama_tokens & toks) {
+        server_prompt res;
+        res.tokens = server_tokens(toks, false);
+        return res;
+    };
+    auto make_task = [](const llama_tokens & toks) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = server_tokens(toks, false);
+        return task;
+    };
+    const std::vector<common_adapter_lora_info> lora;
+
+    // asserts the correct pick, or for a known-bad scenario that the wrong pick is still made
+    auto check = [&](const std::string & name, int id_slot, bool correct) {
+        const bool bad = SLOT_PICK_KNOWN_BAD.count(name) > 0;
+        t.log(name + ": picked slot " + std::to_string(id_slot) + (correct ? " (correct)" : " (WRONG)"));
+        if (bad) {
+            t.assert_true(name + ": known bad, picked slot " + std::to_string(id_slot) + ", must still be wrong (remove it from SLOT_PICK_KNOWN_BAD once fixed)", !correct);
+        } else {
+            t.assert_true(name + ": picked slot " + std::to_string(id_slot), correct);
+        }
+    };
+
+    // production shapes at ~1/20: the OpenCode system prompt, the reviewer's own system prompt (it replaces OpenCode's)
+    const int n_sys_main = 600;
+    const int n_sys_rev  = 200;
+    const llama_tokens sys_main = seq(1,     n_sys_main);
+    const llama_tokens sys_rev  = seq(30000, n_sys_rev);
+
+    server_slot_sched on;
+    on.slot_prompt_similarity = 0.1f;
+    on.pick_extend = 1;
+
+    server_slot_sched off = on;
+    off.pick_extend = 0;
+
+    // U-S6 stale: slot 0 holds a stale unrelated prompt, slot 1 holds A; B shares A's 3036-token system prompt (the
+    // 2026-11-23 smoke). No slot is empty and none is extended, so the similarity pass takes A's slot (f_sim 0.671)
+    {
+        const llama_tokens sys = seq(1, 3036);
+        server_prompt p_stale = make_prompt(seq(60000, 408));
+        server_prompt p_a     = make_prompt(cat(sys, seq(10000, 1377)));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 10, &p_stale },
+            { 1, nullptr, false, 20, &p_a },
+        };
+        const auto task = make_task(cat(sys, seq(20000, 1487)));
+        const int id = on.select(slots, task, lora).id_slot;
+        check("U-S6 stale", id, id == 0);
+    }
+
+    // U-S4 concurrent: main idle on slot 0, review R1 busy on slot 1, review R2 arrives: the only idle slot is main's
+    {
+        server_prompt p_main = make_prompt(cat(sys_main, seq(10000, 4400)));
+        server_prompt p_r1   = make_prompt(cat(sys_rev, seq(40000, 300)));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 30, &p_main },
+            { 1, nullptr, true,  25, &p_r1 },
+        };
+        const auto task = make_task(cat(sys_rev, seq(41000, 600)));
+        const int id = on.select(slots, task, lora).id_slot;
+        check("U-S4 concurrent", id, id != 0);
+    }
+
+    // U-S3 back-to-back and U-S7 big review text: main is the OLDER slot, so a review that no longer matches the
+    // previous review falls to LRU and overwrites main. f_sim of R2 against R1 is 200/1700 = 0.118 (U-S3), 200/2200 =
+    // 0.091 (U-S7)
+    for (const float sps : { 0.1f, 0.0f, 0.5f }) {
+        char tag[32];
+        snprintf(tag, sizeof(tag), "sps %.1f", sps);
+
+        server_slot_sched s = on;
+        s.slot_prompt_similarity = sps;
+
+        {
+            server_prompt p_main = make_prompt(cat(sys_main, seq(10000, 4400)));
+            server_prompt p_r1   = make_prompt(cat(sys_rev, seq(40000, 300)));
+            const std::vector<server_slot_info> slots = {
+                { 0, nullptr, false, 10, &p_main },
+                { 1, nullptr, false, 20, &p_r1 },
+            };
+            const auto task = make_task(cat(sys_rev, seq(41000, 1500)));
+            const int id = s.select(slots, task, lora).id_slot;
+            check(std::string("U-S3 back-to-back ") + tag, id, id == 1);
+        }
+
+        {
+            server_prompt p_main = make_prompt(cat(sys_main, seq(10000, 4400)));
+            server_prompt p_r1   = make_prompt(cat(sys_rev, seq(40000, 1000)));
+            const std::vector<server_slot_info> slots = {
+                { 0, nullptr, false, 10, &p_main },
+                { 1, nullptr, false, 20, &p_r1 },
+            };
+            const auto task = make_task(cat(sys_rev, seq(41000, 2000)));
+            const int id = s.select(slots, task, lora).id_slot;
+            check(std::string("U-S7 big review ") + tag, id, id == 1);
+        }
+    }
+
+    // U-S8 edit: the main's last user message is edited (a retry), the LCP runs 4700 of 5000 cached tokens, well past
+    // the other slot's 0: main stays on its slot and is saved
+    {
+        const llama_tokens main_toks = cat(sys_main, seq(10000, 4400));
+        server_prompt p_main = make_prompt(main_toks);
+        server_prompt p_r1   = make_prompt(cat(sys_rev, seq(40000, 600)));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 10, &p_main },
+            { 1, nullptr, false, 20, &p_r1 },
+        };
+        llama_tokens edited(main_toks.begin(), main_toks.begin() + 4700);
+        const auto plan = on.select(slots, make_task(cat(edited, seq(50000, 200))), lora);
+        check("U-S8 edit", plan.id_slot, plan.id_slot == 0 && plan.update_cache);
+    }
+
+    // U-S9 shared system prompt: the reviews keep OpenCode's system prompt, so a review matches main as well as the
+    // previous review; main is the older slot
+    {
+        server_prompt p_main = make_prompt(cat(sys_main, seq(10000, 4400)));
+        server_prompt p_r1   = make_prompt(cat(sys_main, seq(40000, 300)));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 10, &p_main },
+            { 1, nullptr, false, 20, &p_r1 },
+        };
+        const auto task = make_task(cat(sys_main, seq(41000, 1500)));
+        const int id = on.select(slots, task, lora).id_slot;
+        check("U-S9 shared sys", id, id == 1);
+    }
+
+    // U-S12 dead main: after a compaction slot 1 holds the new main; a review must not take it. The old main on
+    // slot 0 is dead and may go
+    {
+        server_prompt p_old = make_prompt(cat(sys_main, seq(10000, 4400)));
+        server_prompt p_new = make_prompt(cat(sys_main, seq(20000, 300)));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 10, &p_old },
+            { 1, nullptr, false, 20, &p_new },
+        };
+        const auto task = make_task(cat(sys_rev, seq(41000, 400)));
+        const int id = on.select(slots, task, lora).id_slot;
+        check("U-S12 dead main", id, id != 1);
+    }
+
+    // the switch off picks as before for these shapes: record that U-S6 and U-S4 are not specific to the switch
+    {
+        server_prompt p_main = make_prompt(cat(sys_main, seq(10000, 4400)));
+        server_prompt p_r1   = make_prompt(cat(sys_rev, seq(40000, 300)));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 30, &p_main },
+            { 1, nullptr, true,  25, &p_r1 },
+        };
+        t.assert_equal("off: U-S4 concurrent also lands on main (today)", 0,
+                       off.select(slots, make_task(cat(sys_rev, seq(41000, 600))), lora).id_slot);
+    }
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1572,6 +1756,7 @@ int main(int argc, char ** argv) {
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_prompt_cache_hold", test_server_prompt_cache_hold);
     t.test("server_slot_pick_extend", test_server_slot_pick_extend);
+    t.test("server_slot_pick_opencode", test_server_slot_pick_opencode);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_queue_yield", test_server_queue_yield);
     t.test("decision_escape", test_decision_escape);
