@@ -380,6 +380,7 @@ class Run:
         self.rng = random.Random(seed)
         self.problems = []
         self.drift = []
+        self.waits = []
         self.n_req = 0
         os.makedirs(LOG_DIR, exist_ok=True)
         self.jsonl = open(os.path.join(LOG_DIR, f"{scenario}.jsonl"), "w", encoding="utf-8")
@@ -402,22 +403,29 @@ class Run:
             body["stream"] = True
         return body
 
-    def post(self, prompt, id_slot=None):
-        return _http("POST", self.server.url + "/completion", self._body(prompt, id_slot))
+    def post(self, prompt, id_slot=None, extra=None):
+        t_sent = time.time()
+        resp = _http("POST", self.server.url + "/completion", dict(self._body(prompt, id_slot), **(extra or {})))
+        resp["_t"] = (t_sent, time.time())  # for wait_s
+        return resp
 
     def post_any(self, prompt, extra=None):
         """POST that returns (status, body) instead of raising on an HTTP error (S15: a request may fail)."""
         body = dict(self._body(prompt), **(extra or {}))
+        t_sent = time.time()
         try:
-            return 200, _http("POST", self.server.url + "/completion", body)
+            resp = _http("POST", self.server.url + "/completion", body)
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", "replace")[:300]
+        resp["_t"] = (t_sent, time.time())
+        return 200, resp
 
     def post_stream(self, prompt, extra, generating):
         """Streamed POST: sets `generating` at the first sampled token, returns (status, resp) with the tokens joined
         and the final chunk's id_slot and timings, or (status, error text)."""
         host, port = self.server.url.split("//", 1)[1].rsplit(":", 1)
         c = http.client.HTTPConnection(host, int(port), timeout=REQ_TIMEOUT)
+        t_sent = time.time()
         try:
             c.request("POST", "/completion", body=json.dumps(dict(self._body(prompt, stream=True), **extra)),
                       headers={"Content-Type": "application/json"})
@@ -442,7 +450,7 @@ class Run:
             if last is None:
                 return 500, "empty stream"
             return 200, {"id_slot": last.get("id_slot"), "tokens": tokens, "timings": last.get("timings") or {},
-                         "tokens_cached": last.get("tokens_cached")}
+                         "tokens_cached": last.get("tokens_cached"), "_t": (t_sent, time.time())}
         except (OSError, http.client.HTTPException, ValueError) as e:
             return 599, repr(e)[:300]
         finally:
@@ -490,13 +498,19 @@ class Run:
             problems_info = f"restore: cache_n {cache_n} > LCP {exact} (src {tm.get('cache_src')})"
         else:
             problems_info = ""
+        # wait_s: the time the request spent outside its own prompt read and generation (queued, deferred by the hold)
+        t = resp.get("_t")
+        wait_s = None
+        if t is not None:
+            wait_s = round((t[1] - t[0]) - ((tm.get("prompt_ms") or 0) + (tm.get("predicted_ms") or 0)) / 1000, 3)
+            self.waits.append((label, wait_s))
         self.problems += problems
         self.n_req += 1
         rec = {"scenario": self.scenario, "label": label, "conv": conv, "slot": slot, "prompt_len": len(prompt),
                "reply_len": len(reply), "cache_n": cache_n, "prompt_n": tm.get("prompt_n"),
                "cache_src": tm.get("cache_src"), "acceptable": sorted(acceptable), "main_slot_before": main_before,
                "expected_cache_n": exact, "bounds": [lo, hi], "busy": sorted(busy), "problems": problems,
-               "info": problems_info, "t": round(time.time(), 3)}
+               "info": problems_info, "wait_s": wait_s, "t": round(time.time(), 3)}
         self.jsonl.write(json.dumps(rec) + "\n")
         self.jsonl.flush()
         return resp
@@ -507,27 +521,37 @@ class Run:
     def send_pair(self, first, second):
         """Concurrency: `second` is sent once `first`'s prompt processing has started. Each is (conv, label, prompt).
         Judged in dispatch order; the second sees the first's slot as busy."""
-        out = [None, None]
+        return self.send_concurrent([first, second])
+
+    def send_concurrent(self, reqs, gap_s=0.3, held=False):
+        """The first of `reqs` is sent, then once its prompt processing has started the others, `gap_s` apart (so
+        their arrival order is known). Judged in arrival order; each later one sees the first's slot as busy, or with
+        `held` as idle (it must wait for the first and is judged as served after it, S17). An optional fourth item
+        is extra request fields (S17: the first generates for a while)."""
+        out = [None] * len(reqs)
         errs = []
 
-        def worker(i, prompt):
+        def worker(i, prompt, extra):
             try:
-                out[i] = self.post(prompt)
+                out[i] = self.post(prompt, extra=extra)
             except Exception as e:  # surfaced below
                 errs.append(e)
 
         before = self.slots_busy()
-        t1 = threading.Thread(target=worker, args=(0, first[2]))
-        t1.start()
+        threads = [threading.Thread(target=worker, args=(i, r[2], r[3] if len(r) > 3 else None))
+                   for i, r in enumerate(reqs)]
+        threads[0].start()
         self.wait_busy(exclude=before)
-        t2 = threading.Thread(target=worker, args=(1, second[2]))
-        t2.start()
-        t1.join()
-        t2.join()
+        for th in threads[1:]:
+            th.start()
+            time.sleep(gap_s)
+        for th in threads:
+            th.join()
         if errs:
             raise errs[0]
-        self.judge(first[0], first[1], first[2], out[0])
-        self.judge(second[0], second[1], second[2], out[1], busy={out[0]["id_slot"]})
+        self.judge(reqs[0][0], reqs[0][1], reqs[0][2], out[0])
+        for r, resp in zip(reqs[1:], out[1:]):
+            self.judge(r[0], r[1], r[2], resp, busy=() if held else {out[0]["id_slot"]})
         return out
 
     def send_aborted(self, conv, label, prompt, after_s=0.5):
@@ -557,6 +581,16 @@ class Run:
         self.jsonl.flush()
 
     def finish(self):
+        # wait_s per arm: one summary line in the JSONL and in <LOG_DIR>/wait_s.tsv (and on stdout, shown with -s)
+        if self.waits:
+            ws = [w for _, w in self.waits]
+            top = sorted(self.waits, key=lambda x: -x[1])[:3]
+            self.note({"label": "wait_s", "n": len(ws), "max": max(ws), "total": round(sum(ws), 3), "top": top})
+            line = (f"{self.scenario}\tn {len(ws)}\tmax {max(ws):.3f}\ttotal {sum(ws):.3f}\t"
+                    + " ".join(f"{lb}={w:.3f}" for lb, w in top))
+            print("wait_s " + line)
+            with open(os.path.join(LOG_DIR, "wait_s.tsv"), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
         self.jsonl.close()
         if self.drift:
             raise OracleDrift("\n".join(self.drift))
@@ -668,6 +702,19 @@ def sc_s4(run):
     r1 = rs + run.toks(sz(600))
     r2 = rs + run.toks(sz(600))
     run.send_pair(("rev1", "rev1", r1), ("rev2", "rev2", r2))
+
+
+def sc_s4b(run):
+    """Three fresh reviews: R2 and R3 sent while R1 is busy and the main idle. Neither may take the main's slot; both
+    wait for R1's slot (the hold) and are served in arrival order (a release requeues one deferred task, FIFO)."""
+    new_main(run, first=sz(400))
+    rs = sys_rev(run)
+    revs = [(f"rev{i}", f"rev{i}", rs + run.toks(sz(600))) for i in (1, 2, 3)]
+    out = run.send_concurrent(revs)
+    done = [r["_t"][1] for r in out[1:]]
+    if done != sorted(done):
+        run.problems.append(f"S4b: the held reviews finished out of arrival order (rev2 {done[0]:.3f}, rev3 "
+                            f"{done[1]:.3f})")
 
 
 def sc_s5(run):
@@ -848,38 +895,53 @@ def sc_s16(run):
     m.resend("main-retemplated", nxt)
 
 
-SCENARIOS = {"S1": sc_s1, "S2": sc_s2, "S3": sc_s3, "S4": sc_s4, "S5": sc_s5, "S6": sc_s6, "S7": sc_s7,
-             "S8": sc_s8, "S8b": sc_s8b, "S9": sc_s9, "S11": sc_s11, "S12": sc_s12, "S13": sc_s13, "S16": sc_s16}
+def sc_s17(run, tiny=True):
+    """Concurrent continuation (real traffic, 35B layer 1, 2026-11-23 20:21): the main's next turn is busy on its slot
+    and a second request of the same conversation (the main's history plus other new text) arrives. The other slot
+    holds a tiny dead prompt (S17) or is empty (S17e). Pass: the second waits for the main's slot and reuses its cells
+    instead of re-reading the whole history beside it."""
+    m = new_main(run, first=sz(2000))
+    m.turn("main2", run.toks(run.rand(300, 600)))
+    if tiny:
+        run.send("tiny", "tiny", TEMPLATE + run.toks(sz(360)))
+    first = m.next_prompt(run.toks(sz(2000)))  # a long read, so the second arrives while it runs
+    second = m.prompt + run.toks(sz(300))
+    # the server picks a slot for a new task only between batches: the first must still be generating after its prompt
+    # batch, or the second is picked after the release and the hold is never reached (seen 2026-11-23: a 1-token reply)
+    gen = {"n_predict": 24, "ignore_eos": True}
+    out = run.send_concurrent([("main", "main3", first, gen), ("main", "main3b", second)], held=True)
+    m.prompt = second + (out[1].get("tokens") or [])
+    m.turn("main4", run.toks(run.rand(150, 400)))
+
+
+SCENARIOS = {"S1": sc_s1, "S2": sc_s2, "S3": sc_s3, "S4": sc_s4, "S4b": sc_s4b, "S5": sc_s5, "S6": sc_s6, "S7": sc_s7,
+             "S8": sc_s8, "S8b": sc_s8b, "S9": sc_s9, "S11": sc_s11, "S12": sc_s12, "S13": sc_s13, "S16": sc_s16,
+             "S17": sc_s17, "S17e": lambda run: sc_s17(run, tiny=False)}
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # known-bad: scenarios red on the unchanged rule (59672c775's select()), from the real run. The fix removes them.
 # ---------------------------------------------------------------------------------------------------------------
 
-_STALE = "the stale slot is not preferred: B1 goes by LCP similarity to A's slot (R1, u1 U-S6)"
-_LRU = "R2's f_sim is under -sps (or the pass is off), LRU takes the older main slot (R3, u1 U-S3/U-S7)"
-# run 1, 2026-11-23, build-spr-u1-cpu (59672c775's select()), SLOTPICK_SCALE 0.1
+_STALE = ("accepted limit (user decision Q1): two live conversations share a system prompt, so B1's best f_sim is "
+          "A's slot and C4 takes it over the stale one; telling them apart needs per-slot history (u1 U-S6)")
+# run 1, 2026-11-23, build-spr-u1-cpu (59672c775's select()), SLOTPICK_SCALE 0.1, red: S4, S6, S7, S8b, S9, S10 (S3,
+# S7 at sps 0.0 and 0.5), S14 (S6, S7), H-S6, S15, S16. The fix (C4 plus the release-driven hold, the ext guard)
+# turned S4, S7, S9, S10 and S14-S7 green and S16 with the guard; what is left are known limits or the fix-pool sub.
+# S17/S17e (added with the busy hold) come from real traffic, not from run 1
 KNOWN_BAD = {
-    "S4": "R2 sent while R1 is busy: the only idle slot is the main's, LRU takes it (R2, u1 U-S4)",
     "S6": _STALE,
-    "S7": "S7 mis-picks on the unchanged rule: " + _LRU,
-    "S8b": "an edited main turn with the other slot empty goes to the empty slot and re-reads in full: is_own_slot "
-           "needs another non-empty slot (the accepted limit 'Re-review L-1' in select())",
-    "S9": "a shared system prompt ties on f_sim and the older-slot tie goes to the main (u1 U-S9)",
-    "S10-S3-sps0.0": "S3 at sps 0.0 mis-picks on the unchanged rule: " + _LRU,
-    "S10-S3-sps0.5": "S3 at sps 0.5 mis-picks on the unchanged rule: " + _LRU,
-    "S10-S7-sps0.0": "S7 at sps 0.0 mis-picks on the unchanged rule: " + _LRU,
-    "S10-S7-sps0.5": "S7 at sps 0.5 mis-picks on the unchanged rule: " + _LRU,
+    "S8b": "known limit: an edited main turn with the other slot empty goes to the empty slot and re-reads in full; "
+           "is_own_slot needs another non-empty slot ('Re-review L-1' in select()), and C4 runs only with no empty slot",
+    "S17e": "known limit beside S8b: a concurrent continuation of the busy main with the other slot empty takes the "
+            "empty slot and re-reads the history; a hold would not help, after the release it would still go to the "
+            "empty slot ('Re-review L-1' in select()); a relaxed own rule would flip this (u1 U-S17 empty)",
     "S14-S6": "S6 with --cache-ram 256: " + _STALE + "; the RAM restore hides the re-read (cache_n above the LCP)",
-    "S14-S7": "S7 with --cache-ram 256: " + _LRU,
     "H-S6": "S6 on the hybrid model: " + _STALE + "; B1 re-reads in full (no checkpoint below the shared prefix)",
     # probe 2026-11-23 at -c 1024: "Context size has been exceeded", both tasks cancelled (the main's in flight),
-    # both slots left with no cells, the main's next turn re-read in full
+    # both slots left with no cells, the main's next turn re-read in full. Left to the fix-pool sub
     "S15": "pool overflow: the newcomer's prompt overflows the unified pool and the server cancels both tasks, "
            "the main's in-flight turn included, and the main's cells are lost",
-    # correctness guard, not real traffic: run 2026-11-23 logged "selected slot by ext 23/23/360" on slot 1
-    "S16": "guard: an extension of a small slot (23 cells) beats a materially larger LCP (355) on the main's slot; "
-           "the ext pass takes any extended slot before comparing LCPs",
 }
 
 
@@ -915,8 +977,9 @@ def _run(key, scenario, model, sps=0.1, cache_ram=0, hybrid=False, ram=False, se
 
 # strict arm: --cache-ram 0, so a wrong pick shows as a re-read
 
-STRICT_IDS = ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S8b", "S9", "S12", "S13", "S16"]
-RIG_IDS = {"S2", "S3", "S6", "S7", "S8"}
+STRICT_IDS = ["S1", "S2", "S3", "S4", "S4b", "S5", "S6", "S7", "S8", "S8b", "S9", "S12", "S13", "S16", "S17",
+              "S17e"]
+RIG_IDS = {"S2", "S3", "S4", "S6", "S7", "S8"}
 
 
 @pytest.mark.strict
@@ -943,8 +1006,9 @@ def test_restart(sid):
 
 
 # S10: -sps sweep over S2, S3, S7. The 0.1 arm is the default of test_scenario's S2, S3, S7 (same shapes, same seeds),
-# so only 0.0 and 0.5 launch here
-SWEEP = [(s, v) for s in ("S2", "S3", "S7") for v in (0.0, 0.5)]
+# so only 0.0 and 0.5 launch here. S12 at 0.0: with the similarity pass off the fix's fallback (max LCP, then the
+# older slot) must still leave the new main alone
+SWEEP = [(s, v) for s in ("S2", "S3", "S7") for v in (0.0, 0.5)] + [("S12", 0.0)]
 
 
 @pytest.mark.strict
