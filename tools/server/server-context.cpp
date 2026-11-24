@@ -2815,8 +2815,12 @@ private:
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
+            // TODO #112 review M2 (2026-11-24): with the slot pick on, a task can be deferred while a slot is idle (the
+            // select() holds, admit_defer), so one woken task deferred again would spend the release's wake and a
+            // runnable task behind it would wait beside the idle slot (e2e S18). Then a release requeues every
+            // deferred task. Off: one, as upstream
             slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
+                queue_tasks.pop_deferred_task(id_slot, slot_sched.pick_extend > 0);
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -5053,6 +5057,15 @@ private:
 
                     const int id_task = task.id;
 
+                    // #112 fix-pool (a1): no room in the unified pool beside the processing slots, wait for a release.
+                    // Checked before the pick (it does not depend on the slot), so a deferred task leaves no "selected
+                    // slot" line, which the rig's pick counts read as a pick that ran (review L2, 2026-11-24). Off
+                    // (switch off or no -kvu) it returns false at once
+                    if (admit_defer(task)) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task));
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -5071,12 +5084,6 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
-                        break;
-                    }
-
-                    // #112 fix-pool (a1): no room in the unified pool beside the processing slots, wait for a release
-                    if (admit_defer(task)) {
                         queue_tasks.defer(std::move(task));
                         break;
                     }

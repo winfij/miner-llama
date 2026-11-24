@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -110,7 +111,7 @@ int server_queue::get_new_id() {
     return new_id;
 }
 
-void server_queue::pop_deferred_task(int id_slot) {
+void server_queue::pop_deferred_task(int id_slot, bool all) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (!queue_tasks_deferred.empty()) {
         // try to find a task that uses the specified slot
@@ -129,6 +130,16 @@ void server_queue::pop_deferred_task(int id_slot) {
             QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
             queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
             queue_tasks_deferred.pop_front();
+        }
+        // TODO #112 review M2 (2026-11-24): the rest follow the woken task, ahead of newer tasks, in FIFO order. A task
+        // deferred again goes to the back of the deferred queue, so their order is kept; it is deferred again only
+        // beside a busy slot, whose release wakes them again, so this never spins
+        if (all && !queue_tasks_deferred.empty()) {
+            QUE_DBG("pop %zu more deferred tasks\n", queue_tasks_deferred.size());
+            queue_tasks.insert(queue_tasks.begin() + 1,
+                    std::make_move_iterator(queue_tasks_deferred.begin()),
+                    std::make_move_iterator(queue_tasks_deferred.end()));
+            queue_tasks_deferred.clear();
         }
     }
     time_last_task = ggml_time_ms();

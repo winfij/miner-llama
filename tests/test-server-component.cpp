@@ -1034,23 +1034,69 @@ static void test_server_slot_pick_opencode(testing & t) {
         t.assert_equal("off: U-S4d lands on main (today)", 0, off.select(slots, task, lora).id_slot);
     }
 
-    // U-S4e: R2 and R3 both arrive while R1 is busy: both are held, and a held task asked again (a release requeues
-    // one deferred task, the busy slot may be taken again) is held again
+    // U-S4e: R2 and R3 both arrive while R1 is busy: both are held. R1's release requeues both (review M2, in FIFO
+    // order): R2 takes R1's slot, and R3, asked while R2 is busy on it, is held again until R2's release
     {
         server_prompt p_main = make_prompt(cat(sys_main, seq(10000, 4400)));
         server_prompt p_r1   = make_prompt(cat(sys_rev, seq(40000, 300)));
-        const std::vector<server_slot_info> slots = {
+        const auto r2 = make_task(cat(sys_rev, seq(41000, 600)));
+        const auto r3 = make_task(cat(sys_rev, seq(42000, 900)));
+        const std::vector<server_slot_info> r1_busy = {
             { 0, nullptr, false, 30, &p_main },
             { 1, nullptr, true,  25, &p_r1 },
         };
-        const auto r2 = make_task(cat(sys_rev, seq(41000, 600)));
-        const auto r3 = make_task(cat(sys_rev, seq(42000, 900)));
-        const int id2 = on.select(slots, r2, lora).id_slot;
-        const int id3 = on.select(slots, r3, lora).id_slot;
-        const int id2b = on.select(slots, r2, lora).id_slot;
+        const int id2 = on.select(r1_busy, r2, lora).id_slot;
+        const int id3 = on.select(r1_busy, r3, lora).id_slot;
         check("U-S4e R2 held", id2, id2 == -1);
         check("U-S4e R3 held", id3, id3 == -1);
-        check("U-S4e R2 held again", id2b, id2b == -1);
+        const std::vector<server_slot_info> r1_idle = {
+            { 0, nullptr, false, 30, &p_main },
+            { 1, nullptr, false, 35, &p_r1 },
+        };
+        const int id2b = on.select(r1_idle, r2, lora).id_slot;
+        check("U-S4e R2 takes R1's slot", id2b, id2b == 1);
+        // R2 now busy on slot 1: its task holds 800 tokens, so main (4400) still loses more than the busy slot holds
+        server_prompt p_r2 = make_prompt(cat(sys_rev, seq(41000, 600)));
+        const std::vector<server_slot_info> r2_busy = {
+            { 0, nullptr, false, 30, &p_main },
+            { 1, &r2,     true,  40, &p_r2 },
+        };
+        const int id3b = on.select(r2_busy, r3, lora).id_slot;
+        check("U-S4e R3 held while R2 is busy", id3b, id3b == -1);
+    }
+
+    // U-S4f (review M2, e2e S4b at SLOTPICK_SCALE 0.1): a release requeues R2 and R3; R2 launches on R1's slot and R3
+    // is picked in the same pass, while R2's slot still holds R1's cells (cut to the LCP only when the slot is next
+    // processed). Those stale cells are not R2's: the busy size is R2's task (83), not R1's 106 cells, so main (losing
+    // 103) is held. Before: max(106, 83) = 106, and main was taken
+    {
+        const llama_tokens sys_s = seq(30000, 23);
+        server_prompt p_main = make_prompt(cat(seq(1, 63), seq(10000, 40)));
+        server_prompt p_r1   = make_prompt(cat(sys_s, seq(40000, 83)));
+        const auto r2 = make_task(cat(sys_s, seq(41000, 60)));
+        const std::vector<server_slot_info> slots = {
+            { 0, nullptr, false, 30, &p_main },
+            { 1, &r2,     true,  40, &p_r1 },
+        };
+        const auto plan = on.select(slots, make_task(cat(sys_s, seq(42000, 67))), lora);
+        check("U-S4f R3 held beside R2's stale cells", plan.id_slot, plan.id_slot == -1);
+    }
+
+    // U-S17s (review M2): the busy hold must not read a just-launched slot's stale cells either. A review was just
+    // launched on slot 0, which still holds an old conversation's 1000 cells; that conversation's next turn arrives,
+    // slot 1 holds a tiny dead prompt. The stale cells are cut to the review's LCP once slot 0 is processed, so waiting
+    // for slot 0 gains nothing: the turn takes slot 1. Before: busy shares 1000 > 50, held
+    {
+        const llama_tokens conv = cat(sys_main, seq(10000, 400));
+        server_prompt p_stale = make_prompt(conv);
+        server_prompt p_tiny  = make_prompt(seq(60000, 50));
+        const auto rev = make_task(cat(sys_rev, seq(41000, 300)));
+        const std::vector<server_slot_info> slots = {
+            { 0, &rev,    true,  30, &p_stale },
+            { 1, nullptr, false, 10, &p_tiny },
+        };
+        const auto plan = on.select(slots, make_task(cat(conv, seq(11000, 200))), lora);
+        check("U-S17s turn not held by stale cells", plan.id_slot, plan.id_slot == 1);
     }
 
     // U-S3 back-to-back and U-S7 big review text: main is the OLDER slot, so a review that no longer matches the
@@ -1513,6 +1559,78 @@ static void test_server_queue_yield(testing & t) {
 }
 
 //
+// server_queue: the release wake of deferred tasks with the slot pick on and off
+//
+
+// review M2 (TODO #112, 2026-11-24): the slot pick (on) defers a task while a slot is idle (the select() holds,
+// admit_defer), so a release that wakes one deferred task lets a woken task that is deferred again spend the wake while
+// a runnable task behind it waits. On, a release requeues every deferred task: the one asking for the released slot
+// first, then the rest in FIFO order. Off (upstream): one task per release
+static void test_server_slot_pick_wake(testing & t) {
+    for (const bool all : { false, true }) {
+        t.test(all ? "on: a release requeues every deferred task" : "off: a release requeues one deferred task", [all](testing & t) {
+            server_queue q;
+            std::vector<int> taken;
+            std::vector<int> taken_woken;
+            size_t n_deferred = 0;
+            int id_a = -1, id_b = -1, id_c = -1;
+            int n_steps = 0;
+
+            auto make = [&](int id_slot) {
+                server_task task(SERVER_TASK_TYPE_COMPLETION);
+                task.id      = q.get_new_id();
+                task.id_slot = id_slot;
+                return task;
+            };
+
+            q.on_new_task([&](server_task && task, bool) {
+                taken.push_back(task.id);
+                // A is deferred again when woken, as admit_defer does with a task too large for the pool
+                if (task.id == id_a) {
+                    q.defer(std::move(task));
+                }
+                return true;
+            });
+            q.on_update_slots([&]() {
+                n_steps++;
+                if (n_steps == 1) {
+                    // the deferred queue: A, C (asks for slot 1), B
+                    server_task a = make(-1);
+                    server_task c = make(1);
+                    server_task b = make(-1);
+                    id_a = a.id;
+                    id_b = b.id;
+                    id_c = c.id;
+                    q.defer(std::move(a));
+                    q.defer(std::move(c));
+                    q.defer(std::move(b));
+                    taken.clear();
+                    q.pop_deferred_task(1, all); // slot 1 released
+                } else {
+                    taken_woken = taken;
+                    n_deferred  = q.queue_tasks_deferred_size();
+                    q.terminate();
+                }
+            });
+
+            q.post(make(-1)); // starts the first step
+            std::thread loop([&]() { q.start_loop(); });
+            loop.join();
+
+            if (all) {
+                t.assert_true("C (asks for the released slot), then A and B in FIFO order",
+                        taken_woken == std::vector<int>({ id_c, id_a, id_b }));
+                t.assert_equal("only A, deferred again, is left", (size_t) 1, n_deferred);
+            } else {
+                t.assert_true("only C is woken", taken_woken == std::vector<int>({ id_c }));
+                t.assert_equal("A and B are left", (size_t) 2, n_deferred);
+            }
+            t.assert_equal("steps", 2, n_steps);
+        });
+    }
+}
+
+//
 // server_decision_escape_special_tokens
 //
 
@@ -1930,6 +2048,7 @@ int main(int argc, char ** argv) {
     t.test("server_prompt_cache_hold", test_server_prompt_cache_hold);
     t.test("server_slot_pick_extend", test_server_slot_pick_extend);
     t.test("server_slot_pick_opencode", test_server_slot_pick_opencode);
+    t.test("server_slot_pick_wake", test_server_slot_pick_wake);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_queue_yield", test_server_queue_yield);
     t.test("decision_escape", test_decision_escape);
