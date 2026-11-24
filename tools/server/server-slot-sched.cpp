@@ -508,10 +508,28 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
         bool has_empty = false;
 
+        // TODO #112 review M2 (2026-11-24): a slot launched in this pass (a release requeues every deferred task, so
+        // the next one is picked right after) still holds its previous task's cells, cut to its task's LCP only when
+        // the slot is next processed. Cells that its task's prompt does not extend are such stale cells: neither the
+        // busy hold nor the busy size reads them (u1 U-S4f, U-S17s; e2e S4b took the main's slot beside them)
+        const auto busy_stale = [](const server_slot_info & s) {
+            const auto & cells = s.prompt->tokens;
+            return s.task != nullptr && cells.get_common_prefix(s.task->tokens) < std::min(cells.size(), s.task->tokens.size());
+        };
+
+        // TODO #112 S17 (2026-11-23): the longest LCP of the task with a busy slot, its cells or its task's prompt
+        size_t lcp_busy = 0;
+
         for (const auto & slot : slots) {
             const auto & tokens = slot.prompt->tokens;
 
             if (slot.is_processing) {
+                if (!busy_stale(slot)) {
+                    lcp_busy = std::max(lcp_busy, tokens.get_common_prefix(task.tokens));
+                }
+                if (slot.task != nullptr) {
+                    lcp_busy = std::max(lcp_busy, slot.task->tokens.get_common_prefix(task.tokens));
+                }
                 continue;
             }
 
@@ -542,6 +560,29 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
         }
 
+        // TODO #112 ext guard (2026-11-23): an extension of a small slot must not beat a larger LCP on another idle
+        // slot (e2e S16: ext 23/23/360 against 355 on main's slot); the task then picks as if nothing were extended
+        if (ret != nullptr && lcp_best < lcp_near) {
+            ret = nullptr;
+        }
+
+        // TODO #112 S17 (2026-11-23), the busy hold: a busy slot that shares more with the task than the chosen idle
+        // slot holds (a concurrent continuation of the main conversation, real traffic 2026-11-23 20:21) wins once
+        // released, so the task waits for it instead of re-reading the shared prefix beside it. Not on the
+        // empty-slot pick: after the release the task would still go to the empty slot (Re-review L-1), the known
+        // limit beside S8b. The deferral is logged here in select(), not in the lambda: the rig's pick extraction
+        // greps "select:", and a line logged from a lambda is prefixed "operator ():"
+        const auto held_for_busy = [&](const server_slot_info & s) {
+            return lcp_busy > s.prompt->tokens.size();
+        };
+
+        // each deferral line ends with the held task's id (the line's "task" field is the slot's, review L6)
+        if (ret != nullptr && held_for_busy(*ret)) {
+            SLT_INF(*ret, "deferred: busy shares %zu, slot has %zu, task %d\n", lcp_busy, ret->prompt->tokens.size(), task.id);
+
+            return {};
+        }
+
         // the one INF line per pick, kept short for the rig log, which wraps at ~98 characters: lcp/cached/task
         if (ret != nullptr) {
             SLT_INF(*ret, "selected slot by ext %zu/%zu/%zu\n", lcp_best, ret->prompt->tokens.size(), task.tokens.size());
@@ -557,6 +598,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // Re-review L-1: so this cannot fire at -np 2: the other slot is the empty one, no other non-empty slot
             // exists, and the pick falls to the similarity pass, i.e. the accepted limit
             if (near != nullptr && is_own_slot(slots, task, near, lcp_near)) {
+                if (held_for_busy(*near)) {
+                    SLT_INF(*near, "deferred: busy shares %zu, slot has %zu, task %d\n", lcp_busy, near->prompt->tokens.size(), task.id);
+
+                    return {};
+                }
+
                 ret = near;
 
                 SLT_INF(*ret, "selected slot by own %zu/%zu/%zu\n", lcp_near, ret->prompt->tokens.size(), task.tokens.size());
@@ -567,6 +614,82 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             skip_sim = true;
+        } else {
+            // TODO #112 (2026-11-23), C4 plus a release-driven hold. With no extended and no empty slot the similarity
+            // pass and LRU below weigh only the LCP fraction and age, never what the overwritten slot loses: a review
+            // under -sps, or one arriving while the other review was busy, took the main's slot (u1 U-S3, U-S4, U-S7,
+            // U-S9). Here: the best f_sim over -sps (ties: the smaller loss, then the older slot), else the longest
+            // LCP (ties: the older slot); a slot with another lora config counts as LCP 0. If a slot is busy and the
+            // pick would lose more than the smallest busy slot holds, the task is deferred: the caller defers on -1
+            // and each release requeues every deferred task (review M2). Accepted limit (U-S6): two live
+            // conversations sharing a system prompt are told apart only by LCP
+            const server_slot_info * best = nullptr;
+            size_t lcp_c = 0;
+            bool   sim_c = false;
+
+            bool   any_busy = false;
+            size_t busy_min = 0;
+
+            for (const auto & slot : slots) {
+                if (slot.is_processing) {
+                    const size_t n_busy = busy_stale(slot) ? (size_t) slot.task->n_tokens() :
+                        (size_t) std::max(slot.prompt->n_tokens(), slot.task ? (int) slot.task->n_tokens() : 0);
+
+                    busy_min = any_busy ? std::min(busy_min, n_busy) : n_busy;
+                    any_busy = true;
+                    continue;
+                }
+
+                const size_t lcp_s = lora_should_clear_cache(slot.prompt->lora, lora) ? 0 : slot.prompt->tokens.get_common_prefix(task.tokens);
+                const bool   sim_s = slot_prompt_similarity != 0.0f && float(lcp_s) / task.tokens.size() > slot_prompt_similarity;
+                const size_t n_s   = slot.prompt->tokens.size();
+
+                bool better;
+                if (best == nullptr) {
+                    better = true;
+                } else if (sim_s != sim_c) {
+                    better = sim_s;
+                } else if (lcp_s != lcp_c) {
+                    better = lcp_s > lcp_c;
+                } else if (sim_s && n_s != best->prompt->tokens.size()) {
+                    better = n_s < best->prompt->tokens.size(); // equal LCP: the smaller loss
+                } else {
+                    better = slot.t_last_used < best->t_last_used;
+                }
+
+                if (better) {
+                    best  = &slot;
+                    lcp_c = lcp_s;
+                    sim_c = sim_s;
+                }
+            }
+
+            if (best == nullptr) {
+                return {};
+            }
+
+            if (held_for_busy(*best)) {
+                SLT_INF(*best, "deferred: busy shares %zu, slot has %zu, task %d\n", lcp_busy, best->prompt->tokens.size(), task.id);
+
+                return {};
+            }
+
+            const size_t n_best = best->prompt->tokens.size();
+
+            if (any_busy && n_best - lcp_c > busy_min) {
+                SLT_INF(*best, "deferred: would lose %zu, busy %zu, task %d\n", n_best - lcp_c, busy_min, task.id);
+
+                return {};
+            }
+
+            if (sim_c) {
+                SLT_INF(*best, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
+                        float(lcp_c) / task.tokens.size(), slot_prompt_similarity, float(lcp_c) / n_best);
+            } else {
+                SLT_INF(*best, "selected slot by LCP %zu/%zu/%zu\n", lcp_c, n_best, task.tokens.size());
+            }
+
+            return { best->id, !task.is_stateless() };
         }
     }
 

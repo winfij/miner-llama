@@ -72,7 +72,9 @@ public:
 
     // Call when the state of one slot is changed, it will move one task from deferred to main queue
     // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
-    void pop_deferred_task(int id_slot);
+    // all (TODO #112 review M2, the slot pick switch on): then move every other deferred task in behind it, in FIFO
+    // order; the pick defers a task while a slot is idle, so a woken task deferred again must not spend the wake
+    void pop_deferred_task(int id_slot, bool all = false);
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
