@@ -716,16 +716,21 @@ def sc_s4(run):
     rs = sys_rev(run)
     r1 = rs + run.toks(sz(600))
     r2 = rs + run.toks(sz(600))
-    run.send_pair(("rev1", "rev1", r1, GEN), ("rev2", "rev2", r2))
+    out = run.send_pair(("rev1", "rev1", r1, GEN), ("rev2", "rev2", r2))
+    _check_held(run, "rev2", out[1])
 
 
 def sc_s4b(run):
     """Three fresh reviews: R2 and R3 sent while R1 is busy and the main idle. Neither may take the main's slot; both
-    wait for R1's slot (the hold) and are served in arrival order (a release requeues one deferred task, FIFO)."""
+    wait for R1's slot (the hold) and are served in arrival order (a release requeues every deferred task in FIFO
+    order: R2 runs, R3 is held again until R2's release). R3 is a few tokens longer than R2, so its prompt_n differs
+    and its log lines can be told from R2's."""
     new_main(run, first=sz(400))
     rs = sys_rev(run)
-    revs = [(f"rev{i}", f"rev{i}", rs + run.toks(sz(600))) for i in (1, 2, 3)]
+    revs = [(f"rev{i}", f"rev{i}", rs + run.toks(sz(600) + (7 if i == 3 else 0))) for i in (1, 2, 3)]
     out = run.send_concurrent([revs[0] + (GEN,)] + revs[1:])
+    _check_held(run, "rev2", out[1])
+    _check_held(run, "rev3", out[2])
     done = [r["_t"][1] for r in out[1:]]
     if done != sorted(done):
         run.problems.append(f"S4b: the held reviews finished out of arrival order (rev2 {done[0]:.3f}, rev3 "
@@ -857,6 +862,41 @@ def _wait_log(run, pattern, timeout=60):
     return None
 
 
+# every deferral line ends with the held task's id: select()'s holds ("deferred: busy shares", "deferred: would lose")
+# and admit_defer's "deferred: pool"
+DEFER_ANY = re.compile(r"deferred: [^\n]*, task (\d+)")
+
+
+def _task_of(run, resp):
+    """The server's task id for an answered request: the one print_timing line on its slot with its prompt_n (task
+    ids are not request ordinals, /slots polls take ids too). None if no line or more than one matches."""
+    pn = (resp.get("timings") or {}).get("prompt_n")
+    pat = re.compile(rf"id +{resp['id_slot']} \| task (\d+) \| prompt eval time = +[\d.]+ ms / +{pn} tokens")
+    ids = pat.findall(run.server.log_text())
+    return int(ids[0]) if len(ids) == 1 else None
+
+
+def _check_held(run, label, resp, pattern=DEFER_ANY):
+    """Review L6: the request was deferred, and a deferral line names its task (not just any deferral in the log)."""
+    tid = _task_of(run, resp)
+    held = sorted({int(x) for x in pattern.findall(run.server.log_text())})
+    if tid is None:
+        run.problems.append(f"{label}: no unique prompt eval line on slot {resp['id_slot']} for prompt_n "
+                            f"{(resp.get('timings') or {}).get('prompt_n')}: cannot tie it to a task")
+    elif tid not in held:
+        run.problems.append(f"{label}: no deferral line names its task {tid} (tasks deferred: {held})")
+    return tid
+
+
+def _check_no_pick_before_defer(run, tag):
+    """Review L2: a pick line is logged only for a task that launches; a pool-deferred task leaves none."""
+    seq = re.findall(r"selected slot by|launch_slot_: |deferred: pool", run.server.log_text())
+    bad = sum(1 for i, x in enumerate(seq)
+              if x == "selected slot by" and (i + 1 == len(seq) or seq[i + 1] != "launch_slot_: "))
+    if bad:
+        run.problems.append(f"{tag}: {bad} 'selected slot' line(s) not followed by a launch (a deferred task's pick)")
+
+
 def sc_s15(run, mode="strict"):
     """Pool overflow, the rig shape of 2026-11-23 19:2x (35B layer 1): the main on one slot fills most of the unified
     pool and is generating; a prompt of the same size with a different system prompt (it shares only the template
@@ -934,6 +974,9 @@ def sc_s15(run, mode="strict"):
         run.problems.append(f"new: status {st}, {r}: the newcomer must wait, never be refused")
         return
     run.judge("new", "new", other, r)
+    # review L6: the pool line must name the newcomer's task, not be any line in the log
+    _check_held(run, "new", r, S15_DEFER)
+    _check_no_pick_before_defer(run, "S15")
     if res["main2"][0] == 200:
         tm = r.get("timings") or {}
         started = r["_t"][1] - ((tm.get("prompt_ms") or 0) + (tm.get("predicted_ms") or 0)) / 1000
@@ -986,8 +1029,97 @@ def sc_s17(run, tiny=True):
     first = m.next_prompt(run.toks(sz(2000)))  # a long read, so the second arrives while it runs
     second = m.prompt + run.toks(sz(300))
     out = run.send_concurrent([("main", "main3", first, GEN), ("main", "main3b", second)], held=True)
+    if tiny:
+        # the busy hold (S17e takes the empty slot, its known limit, so no deferral there)
+        _check_held(run, "main3b", out[1])
     m.prompt = second + (out[1].get("tokens") or [])
     m.turn("main4", run.toks(run.rand(150, 400)))
+
+
+def sc_s18(run):
+    """Wake chain (review M2, 2026-11-24): the main generates on its slot, review R1 is busy on the other, and the
+    deferred queue gets A (too large to fit in the pool beside the generating main) then B (a small review). R1's
+    release wakes the deferred queue: A is deferred again by the pool check, and B must still run at once on R1's
+    idle slot. Before the fix a release woke ONE deferred task: A spent the wake and B waited for the main's whole
+    generation beside an idle slot. Pass: B launches before the main's release (log) and starts before the main's
+    turn ends (timing); A's pool line names A's task; no pick line for A while it is deferred (review L2). A then
+    runs after the main's turn and may evict the idle main, as S15's newcomer does (user decision Q4)."""
+    ctx = run.server.ctx
+    head = len(TEMPLATE) + sz(600)
+    m = new_main(run, first=max(1, int(0.25 * ctx) - head))
+    main_slot = run.oracle.main_slot()
+    m2 = m.next_prompt(run.toks(int(0.02 * ctx)))
+    n_gen = int(0.15 * ctx)
+    rs = sys_rev(run)
+    r1 = rs + run.toks(int(0.05 * ctx))
+    a = rs + run.toks(int(0.65 * ctx))
+    b = rs + run.toks(int(0.05 * ctx) + 5)
+    held_main = len(m2) + n_gen
+    shape(len(a) + 4 + held_main > ctx, "S18 A fits beside the generating main")
+    shape(len(a) + 4 <= ctx, "S18 A does not fit in the pool alone")
+    shape(len(b) + 4 + held_main + len(r1) + GEN["n_predict"] <= ctx, "S18 B does not fit beside the main")
+    res = {}
+    generating = threading.Event()
+
+    def main_worker():
+        res["main2"] = run.post_stream(m2, {"n_predict": n_gen, "ignore_eos": True}, generating)
+
+    def worker(key, prompt, extra=None):
+        try:
+            res[key] = run.post(prompt, extra=extra)
+        except Exception as e:  # surfaced below
+            res[key] = e
+
+    tm = threading.Thread(target=main_worker)
+    tm.start()
+    generating.wait(REQ_TIMEOUT)
+    before = run.slots_busy()
+    threads = [threading.Thread(target=worker, args=("r1", r1, GEN))]
+    threads[0].start()
+    run.wait_busy(exclude=before)
+    threads.append(threading.Thread(target=worker, args=("a", a)))
+    threads[-1].start()
+    time.sleep(0.5)
+    threads.append(threading.Thread(target=worker, args=("b", b)))
+    threads[-1].start()
+    for th in threads + [tm]:
+        th.join()
+    for k in ("r1", "a", "b"):
+        if isinstance(res[k], Exception):
+            raise res[k]
+    st, r_main = res["main2"]
+    shape(st == 200, f"S18 main2 failed with {st}: {r_main}")
+    r_r1, r_a, r_b = res["r1"], res["a"], res["b"]
+    shape(r_r1["_t"][1] > r_b["_t"][0], "S18 R1 ended before B was sent (shape too small)")
+    shape(r_main["_t"][1] > r_r1["_t"][1], "S18 the main's turn ended before R1's (shape too small)")
+    other = {1 - main_slot}
+    run.judge("rev1", "rev1", r1, r_r1, busy={main_slot})
+    run.judge("B", "B", b, r_b, busy={main_slot} | other)
+    run.judge("main", "main2", m2, r_main)
+    m.prompt = m2 + r_main["tokens"]
+    run.judge("A", "A", a, r_a, busy={main_slot} | other)
+    evicted = re.search(rf"evicting slot {main_slot} with \d+ tokens", run.server.log_text())
+    run.note({"label": "evict", "line": evicted.group(0) if evicted else None})
+    if evicted:
+        run.oracle.evict(main_slot)
+
+    log = run.server.log_text()
+    _check_held(run, "A", r_a, S15_DEFER)
+    _check_no_pick_before_defer(run, "S18")
+    t_main, t_b = _task_of(run, r_main), _task_of(run, r_b)
+    launch_b = re.search(rf"launch_slot_: id +\d+ \| task {t_b} \| processing task", log) if t_b is not None else None
+    rel_main = re.search(rf"release: id +\d+ \| task {t_main} \| stop processing", log) if t_main is not None else None
+    if launch_b is None or rel_main is None:
+        run.problems.append(f"S18: cannot find B's launch (task {t_b}) or the main's release (task {t_main})")
+    elif launch_b.start() > rel_main.start():
+        run.problems.append(f"S18: B (task {t_b}) launched only after the main's release (task {t_main}): it waited "
+                            "beside an idle slot, A spent the release's wake")
+    tmb = r_b.get("timings") or {}
+    started_b = r_b["_t"][1] - ((tmb.get("prompt_ms") or 0) + (tmb.get("predicted_ms") or 0)) / 1000
+    main_end = r_main["_t"][1]
+    run.note({"label": "b-start", "started": round(started_b, 3), "main2_end": round(main_end, 3)})
+    if started_b >= main_end:
+        run.problems.append(f"S18: B started {started_b - main_end:.2f} s after the main's turn ended")
 
 
 SCENARIOS = {"S1": sc_s1, "S2": sc_s2, "S3": sc_s3, "S4": sc_s4, "S4b": sc_s4b, "S5": sc_s5, "S6": sc_s6, "S7": sc_s7,
@@ -1076,6 +1208,17 @@ def test_pool_overflow(sid):
     mode, cache_ram = S15_ARMS[sid]
     _run(sid, lambda run: sc_s15(run, mode), MODEL, ctx=S15_CTX, cache_ram=cache_ram, ram=cache_ram > 0,
          seed=sum(map(ord, "S15")))
+
+
+# S18: the wake chain (review M2), at S15's small -c so that A cannot fit beside the generating main
+
+
+@pytest.mark.strict
+@pytest.mark.parametrize("sid", [pytest.param("S18", marks=_marks("S18"), id="S18")])
+def test_wake_chain(sid):
+    if URL:
+        pytest.skip("S18 needs a small -c: not with SLOTPICK_URL")
+    _run(sid, sc_s18, MODEL, ctx=S15_CTX)
 
 
 @pytest.mark.strict
