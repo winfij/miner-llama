@@ -4575,10 +4575,11 @@ private:
         auto & cur = *ck;
 
         // q27-87 (LLAMA_MTP_CATCHUP_TAIL_CKPT): the call's catch-up was left out and the draft's sequence is empty: its
-        // part is the empty sequence's state, as create_checkpoint saves it between calls (a restore leaves it empty)
+        // part is the empty sequence's state, as create_checkpoint saves it between calls (a restore leaves it empty); its
+        // speculative state the target's h at the checkpoint, from the call's rows (still in place, as below)
         if (server_catchup_tail_ckpt() && llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) < 0) {
             cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+            common_speculative_get_state_at(spec.get(), slot.id, i_row, cur.data_spec);
             return;
         }
 
