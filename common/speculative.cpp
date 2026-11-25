@@ -2461,10 +2461,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t                  tail_n      = 0;
     bool                     tail_ckpt   = false;
     std::vector<int64_t>     prompt_left;  // [n_seq] from set_prompt_left for the next process(), -1 = no hint
+    std::vector<int64_t>     prompt_left_cur; // [n_seq] the hints of the process() running (taken at its top)
     std::vector<llama_token> short_hold;   // the left-out calls' shortlist ids, in first-seen order
     std::vector<uint8_t>     short_held;   // [n_vocab] whether an id is in short_hold
     uint64_t                 n_tail_skipped = 0;
     uint64_t                 n_tail_run     = 0; // left out since the last catch-up that ran
+    // pending_h after a left-out call: its last h row, as catch_up leaves it. Read at once (a sync) when the next call
+    // may run its catch-up: its hint may fall below N, or without _CKPT it may carry an in-call checkpoint's fill. Else
+    // the row stays in the target's rows (h_unread: dev row, or host index) for get_state until the next process();
+    // a catch-up that runs after it was lost (a second slot's call, no hint) pairs a stale row: n_tail_stale counts them
+    std::vector<int64_t>     h_unread;     // [n_seq] -1 = none
+    std::vector<uint8_t>     h_stale;      // [n_seq] pending_h lost its left-out call's row
+    uint64_t                 n_tail_stale = 0;
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2617,6 +2625,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const char * c = getenv("LLAMA_MTP_CATCHUP_TAIL_CKPT");
         tail_ckpt = c != nullptr && atoi(c) != 0;
         prompt_left.assign(n_seq, -1);
+        prompt_left_cur.assign(n_seq, -1);
+        h_unread.assign(n_seq, -1);
+        h_stale.assign(n_seq, 0);
         SPC_INF("LLAMA_MTP_CATCHUP_TAIL=%d: a fresh prompt's catch-up runs only from the first call with fewer than %d "
                 "prompt tokens after it%s\n", tail_n, tail_n,
                 tail_ckpt ? "; LLAMA_MTP_CATCHUP_TAIL_CKPT=1: also over calls with in-call checkpoints" : "");
@@ -2635,7 +2646,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return false;
         }
         const llama_seq_id seq_id = batch_in.tokens[0].seq_id;
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || prompt_left[seq_id] < tail_n) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || prompt_left_cur[seq_id] < tail_n) {
             return false;
         }
         for (const auto & t : batch_in.tokens) {
@@ -2644,6 +2655,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         return llama_memory_seq_pos_max(llama_get_memory(this->params.ctx_dft), seq_id) < 0;
+    }
+
+    // the target's h row at row (a device row with dev_rows, else the host index of its last call) into out
+    bool h_row_read(const int64_t row, float * out) const {
+        if (dev_rows) {
+            return llama_get_embeddings_nextn_rows(this->params.ctx_tgt, row, 1, out);
+        }
+        const float * h = llama_get_embeddings_nextn_ith(this->params.ctx_tgt, (int32_t) row);
+        if (h == nullptr) {
+            return false;
+        }
+        std::memcpy(out, h, (size_t) n_embd * sizeof(float));
+        return true;
     }
 
     static bool overlap_wanted() {
@@ -2851,7 +2875,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             SPC_INF("LLAMA_MTP_CATCHUP_OVERLAP: %" PRIu64 " catch-ups ran after the next call was queued\n", n_deferred);
         }
         if (tail_n > 0) {
-            SPC_INF("LLAMA_MTP_CATCHUP_TAIL: %" PRIu64 " prompt calls' catch-ups left out\n", n_tail_skipped);
+            SPC_INF("LLAMA_MTP_CATCHUP_TAIL: %" PRIu64 " prompt calls' catch-ups left out, %" PRIu64 " catch-ups ran with "
+                    "a left-out call's h row lost (a stale pairing)\n", n_tail_skipped, n_tail_stale);
         }
         if (cap_on) {
             cap_report();
@@ -2908,6 +2933,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // C735: set_cuts() was for this batch only
         cut_plan cuts = std::move(cuts_next);
         cuts_next = {};
+        // q27-87: set_prompt_left() was for this batch only, the early returns below included
+        if (tail_n > 0) {
+            prompt_left_cur.swap(prompt_left);
+            std::fill(prompt_left.begin(), prompt_left.end(), -1);
+        }
 
         if (batch_in.size() <= 0) {
             return true;
@@ -2917,11 +2947,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
-        // q27-87: set_prompt_left() was for this batch only; a left-out call's ids wait for the next catch-up
+        // q27-87: a left-out call's ids wait for the next catch-up, and its last h row becomes pending_h
         if (tail_n > 0) {
             const bool skip = tail_skip_ok(batch_in, cuts);
-            std::fill(prompt_left.begin(), prompt_left.end(), -1);
+            // the target's call before this one overwrote a left-out call's unread row
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (h_unread[s] >= 0) {
+                    h_unread[s] = -1;
+                    h_stale[s]  = 1;
+                }
+            }
+            if (!skip) {
+                for (const auto & t : batch_in.tokens) {
+                    if (t.seq_id >= 0 && t.seq_id < (llama_seq_id) n_seq && h_stale[t.seq_id]) {
+                        h_stale[t.seq_id] = 0;
+                        n_tail_stale++;
+                    }
+                }
+            }
             if (skip) {
+                const llama_seq_id s     = batch_in.tokens[0].seq_id;
+                const int64_t      n     = batch_in.size();
+                const int64_t      row0  = dev_rows ? llama_get_embeddings_nextn_row0(this->params.ctx_tgt) : 0;
+                // get_state_at() reads this call's rows (an in-call checkpoint's driver state)
+                cu_row_base = row0;
+                h_stale[s]  = 0;
+                // the next call's hint is at least this one's minus n_batch: below N it may run its catch-up
+                if (prompt_left_cur[s] - n_batch_tgt < tail_n || !tail_ckpt) {
+                    if (!h_row_read(row0 + n - 1, pending_h[s].data())) {
+                        h_stale[s] = 1;
+                    }
+                } else {
+                    h_unread[s] = row0 + n - 1;
+                }
                 if (short_on) {
                     if (short_held.empty()) {
                         short_held.assign(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(this->params.ctx_dft))), 0);
@@ -3600,6 +3658,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         data.resize(row_bytes);
+        // q27-87: a left-out call's last row, unread so far (a checkpoint between calls)
+        if (!h_unread.empty() && h_unread[seq_id] >= 0 && h_row_read(h_unread[seq_id], (float *) data.data())) {
+            return true;
+        }
         std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
         return true;
     }
@@ -3614,6 +3676,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        if (!h_unread.empty()) {
+            h_unread[seq_id] = -1;
+            h_stale[seq_id]  = 0;
+        }
     }
 
     // a cut batch's draft pass takes the cuts too, and one row of h per target row joins the parts as pending_h joins

@@ -3170,6 +3170,12 @@ struct mtp_tail_arm {
     bool         tail_ckpt; // LLAMA_MTP_CATCHUP_TAIL_CKPT=1
     bool         hints;     // common_speculative_set_prompt_left before each call's process()
     bool         incall;    // the checkpoint at 48 inside the second call (else at 64, between calls)
+    bool         overlap   = false; // LLAMA_MTP_CATCHUP_OVERLAP=1
+    bool         h_host    = false; // LLAMA_MTP_H_DEV=0: the target's h rows on the host
+    // the reference a left-out catch-up must match: the switch off, no process() for the calls ending at or before
+    // manual_to (in the first read and the re-read), and after the target's call ending there the driver's state set to
+    // the target's h row at manual_to - 1, as the first catch-up that runs must pair it; 0: none
+    int          manual_to = 0;
 };
 
 struct mtp_tail_run {
@@ -3193,6 +3199,18 @@ struct mtp_tail_run {
     std::vector<float>       probs;
     uint32_t                 short_size = 0;
     std::vector<uint8_t>     short_ids; // llama_head_shortlist_contains of every id
+    // q27-87 review M1/M2: the target's h row at the checkpoint's last token and the driver's state saved with it
+    std::vector<float>       h_ckpt;
+    std::vector<uint8_t>     spec_ckpt;
+    // the first read's calls: the target's h row at each call's last token, and the driver's state after the next
+    // call's target decode, before its process() (the h the call's first token pairs with when its catch-up runs)
+    std::vector<std::vector<float>>   h_last;
+    std::vector<std::vector<uint8_t>> pend_before;
+    // a cached continuation after the last draft step (calls of 16, 32 and 32, hints 64, 32, 0): the draft's tokens over it
+    int32_t                  n_dft_cont   = -1;
+    llama_pos                pos_max_cont = -2;
+    std::vector<uint8_t>     state_cont;
+    std::vector<uint8_t>     spec_cont;
 };
 
 // a prompt of 160 tokens in five calls of 32 (the last with its output), a checkpoint at 64 between calls or at 48
@@ -3204,11 +3222,15 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
     test_setenv("LLAMA_DRAFT_SHORTLIST", shortlist);
     test_setenv("LLAMA_MTP_CATCHUP_TAIL", arm.tail);
     test_setenv("LLAMA_MTP_CATCHUP_TAIL_CKPT", arm.tail_ckpt ? "1" : nullptr);
+    test_setenv("LLAMA_MTP_CATCHUP_OVERLAP", arm.overlap ? "1" : nullptr);
+    test_setenv("LLAMA_MTP_H_DEV", arm.h_host ? "0" : nullptr);
     auto unset = []() {
         test_setenv("LLAMA_MTP_KV_ONLY", nullptr);
         test_setenv("LLAMA_DRAFT_SHORTLIST", nullptr);
         test_setenv("LLAMA_MTP_CATCHUP_TAIL", nullptr);
         test_setenv("LLAMA_MTP_CATCHUP_TAIL_CKPT", nullptr);
+        test_setenv("LLAMA_MTP_CATCHUP_OVERLAP", nullptr);
+        test_setenv("LLAMA_MTP_H_DEV", nullptr);
     };
 
     auto ctx_params_for = [&](const bool mtp) {
@@ -3302,8 +3324,27 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
     llama_tokens context;
     llama_pos    pos = 0;
 
-    // the calls ending at ends from pos, the server's way; the checkpoint where the first read reaches it
-    auto read = [&](const std::vector<int> & ends, const bool take_ckpt) {
+    // the target's h row at row i of its last call, as the driver reads it (the device rows, else the host's)
+    const int32_t n_embd = llama_model_n_embd_out(model);
+    auto h_row = [&](const int32_t i) {
+        std::vector<float> h((size_t) n_embd);
+        llama_synchronize(ctx_tgt);
+        if (!llama_get_embeddings_nextn_rows(ctx_tgt, llama_get_embeddings_nextn_row0(ctx_tgt) + i, 1, h.data())) {
+            const float * p = llama_get_embeddings_nextn_ith(ctx_tgt, i);
+            if (p == nullptr) {
+                throw std::runtime_error("the target's h row was not read");
+            }
+            std::memcpy(h.data(), p, h.size()*sizeof(float));
+        }
+        return h;
+    };
+    // the token at position i: the prompt's, and past it (a continuation) others of the prompt's
+    auto tok = [&](const int i) { return i < n_prompt ? tokens[i] : tokens[(size_t) (i*7) % n_prompt]; };
+
+    // the calls ending at ends from pos, the server's way, the input ending at n_end (its output there, the hint n_end
+    // minus a call's end); the checkpoint where the first read reaches it; first: record h_last and pend_before; manual:
+    // arm.manual_to's reference
+    auto read = [&](const std::vector<int> & ends, const bool take_ckpt, const int n_end, const bool manual, const bool first) {
         for (size_t c = 0; c < ends.size(); ++c) {
             const int a = pos;
             const int b = ends[c];
@@ -3328,8 +3369,8 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
 
             common_batch batch(ctx_tgt);
             for (int i = a; i < b; ++i) {
-                batch.add(tokens[i], pos++, 0, i + 1 == n_prompt);
-                context.push_back(tokens[i]);
+                batch.add(tok(i), pos++, 0, i + 1 == n_end);
+                context.push_back(tok(i));
             }
             llama_set_ubatch_cuts(ctx_tgt, cuts.data(), cuts.size());
             const int32_t rc = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -3337,14 +3378,34 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
             if (rc != 0) {
                 throw std::runtime_error("failed to decode a prompt call");
             }
-            if (!fills.empty()) {
-                common_speculative_set_cuts(spec.get(), cuts, fills);
+            // before process(): with LLAMA_MTP_CATCHUP_OVERLAP a held call's rows move to the other half
+            if (first && c > 0) {
+                run.pend_before.emplace_back();
+                common_speculative_get_state(spec.get(), 0, run.pend_before.back());
             }
-            if (arm.hints) {
-                common_speculative_set_prompt_left(spec.get(), 0, n_prompt - b);
+            const std::vector<float> h_end = h_row(b - a - 1);
+            if (first) {
+                run.h_last.push_back(h_end);
             }
-            if (!common_speculative_process(spec.get(), batch)) {
-                throw std::runtime_error("the driver failed on a prompt call");
+            if (take_ckpt && n_ckpt > a && n_ckpt <= b) {
+                run.h_ckpt = h_row(n_ckpt - a - 1);
+            }
+            if (manual && b <= arm.manual_to) {
+                // the reference: no catch-up over this call; the next one pairs its first token with this call's last h
+                if (b == arm.manual_to) {
+                    common_speculative_set_state(spec.get(), 0,
+                            std::vector<uint8_t>((const uint8_t *) h_end.data(), (const uint8_t *) (h_end.data() + h_end.size())));
+                }
+            } else {
+                if (!fills.empty()) {
+                    common_speculative_set_cuts(spec.get(), cuts, fills);
+                }
+                if (arm.hints) {
+                    common_speculative_set_prompt_left(spec.get(), 0, n_end - b);
+                }
+                if (!common_speculative_process(spec.get(), batch)) {
+                    throw std::runtime_error("the driver failed on a prompt call");
+                }
             }
 
             if (!fills.empty()) {
@@ -3355,11 +3416,12 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
                     throw std::runtime_error("the target's part of the in-call checkpoint was not taken");
                 }
                 ck.data_tgt.assign(tgt.begin(), tgt.end());
-                common_speculative_after_catchup(spec.get(), [&, i_row = (int32_t) fills[0].i_end]() {
+                const bool left_out = arm.tail_ckpt || (manual && b <= arm.manual_to);
+                common_speculative_after_catchup(spec.get(), [&, left_out, i_row = (int32_t) fills[0].i_end]() {
                     run.pos_max_ckpt = llama_memory_seq_pos_max(mem_dft(), 0);
-                    if (arm.tail_ckpt && llama_memory_seq_pos_max(mem_dft(), 0) < 0) {
+                    if (left_out && llama_memory_seq_pos_max(mem_dft(), 0) < 0) {
                         ck.update_dft(ctx_dft, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                        common_speculative_get_state(spec.get(), 0, ck.data_spec);
+                        common_speculative_get_state_at(spec.get(), 0, i_row, ck.data_spec);
                         run.ckpt_empty_seq = true;
                         ck_taken = true;
                         return;
@@ -3429,7 +3491,8 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
         return argmax(batch.size() - 1);
     };
 
-    read({ 32, 64, 96, 128, 160 }, true);
+    read({ 32, 64, 96, 128, 160 }, true, n_prompt, arm.manual_to > 0, true);
+    run.spec_ckpt      = ck.data_spec;
     run.n_dft_prompt   = n_dft() - n_dft_init;
     run.pos_min_prompt = llama_memory_seq_pos_min(mem_dft(), 0);
     run.logits_prompt  = last_logits();
@@ -3462,7 +3525,8 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
     context.assign(tokens.begin(), tokens.begin() + n_ckpt);
     pos = n_ckpt;
     const int32_t n_dft0 = n_dft();
-    read(arm.incall ? std::vector<int>{ 64, 96, 128, 160 } : std::vector<int>{ 96, 128, 160 }, false);
+    read(arm.incall ? std::vector<int>{ 64, 96, 128, 160 } : std::vector<int>{ 96, 128, 160 }, false, n_prompt,
+            arm.manual_to > 0, false);
     run.n_dft_reread   = n_dft() - n_dft0;
     run.pos_min_reread = llama_memory_seq_pos_min(mem_dft(), 0);
     run.logits_reread  = last_logits();
@@ -3474,6 +3538,148 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
     run.state_end = state_dft();
     common_speculative_get_state(spec.get(), 0, run.spec_end);
 
+    // a cached continuation: the draft holds the prompt's tail and the generated tokens, so its catch-up runs over
+    // every call even where the hints leave N tokens after it
+    {
+        const int p0 = pos;
+        const int32_t n_dft1 = n_dft();
+        read({ p0 + 16, p0 + 48, p0 + 80 }, false, p0 + 80, false, false); // the fixture's n_ctx is 256
+        run.n_dft_cont   = n_dft() - n_dft1;
+        run.pos_max_cont = llama_memory_seq_pos_max(mem_dft(), 0);
+        common_speculative_begin(spec.get(), 0, context);
+        step(argmax(-1), 1);
+        common_speculative_flush(spec.get());
+        run.state_cont = state_dft();
+        common_speculative_get_state(spec.get(), 0, run.spec_cont);
+    }
+
+    spec.reset();
+    return run;
+}
+
+// two sequences (q27-87 review M3c), prompts of 160 each, the target's n_batch 64, LLAMA_MTP_CATCHUP_TAIL=64 and _CKPT=1
+// with hints on every call. alt: single-sequence calls of 32 in turn up to 96 each (left out), then two mixed calls of
+// 64 (32 of each sequence); mixed: every call mixed. manual: the reference as mtp_tail_arm::manual_to (the switch off,
+// no process() for the single calls, each sequence's state set to its h at 95 after its call ending there)
+struct mtp_tail2_run {
+    int32_t              n_dft = -1;
+    std::vector<uint8_t> state[2];
+    std::vector<uint8_t> spec[2];
+};
+
+static mtp_tail2_run mtp_tail_seq2(llama_model * model, const std::vector<llama_token> & tokens,
+        const mtp_overlap_config & cfg, const bool alt, const bool manual) {
+    test_setenv("LLAMA_MTP_KV_ONLY", cfg.kv_only ? "1" : nullptr);
+    test_setenv("LLAMA_MTP_CATCHUP_TAIL", manual ? nullptr : "64");
+    test_setenv("LLAMA_MTP_CATCHUP_TAIL_CKPT", manual ? nullptr : "1");
+    auto unset = []() {
+        test_setenv("LLAMA_MTP_KV_ONLY", nullptr);
+        test_setenv("LLAMA_MTP_CATCHUP_TAIL", nullptr);
+        test_setenv("LLAMA_MTP_CATCHUP_TAIL_CKPT", nullptr);
+    };
+
+    auto ctx_params_for = [&](const bool mtp) {
+        llama_context_params p = llama_context_default_params();
+        p.ctx_type        = mtp ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT;
+        p.n_ctx           = 0;
+        p.n_batch         = 64;
+        p.n_ubatch        = mtp ? 18 : 8;
+        p.n_seq_max       = 2;
+        p.n_threads       = 4;
+        p.n_threads_batch = 4;
+        p.type_k          = cfg.type_kv;
+        p.type_v          = cfg.type_kv;
+        p.flash_attn_type = cfg.fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        p.n_outputs_max_per_seq = 4;
+        return p;
+    };
+
+    llama_context_ptr lctx_tgt(llama_init_from_model(model, ctx_params_for(false)));
+    llama_context_ptr lctx_dft(llama_init_from_model(model, ctx_params_for(true)));
+    if (!lctx_tgt || !lctx_dft) {
+        unset();
+        throw std::runtime_error("failed to create the target or the MTP context");
+    }
+    llama_context * ctx_tgt = lctx_tgt.get();
+    llama_context * ctx_dft = lctx_dft.get();
+
+    common_params_speculative sp;
+    sp.types                  = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    sp.draft.ctx_tgt          = ctx_tgt;
+    sp.draft.ctx_dft          = ctx_dft;
+    sp.draft.n_max            = 3;
+    sp.draft.n_min            = 0;
+    sp.draft.p_min            = 0.0f;
+    sp.draft.backend_sampling = cfg.backend_sampling;
+    common_speculative_ptr spec(common_speculative_init(sp, 2));
+    unset();
+    if (!spec) {
+        throw std::runtime_error("failed to create the draft-mtp driver");
+    }
+
+    const int n_prompt = 160;
+    const int32_t n_embd = llama_model_n_embd_out(model);
+    auto n_dft = [&]() {
+        llama_synchronize(ctx_dft);
+        const auto d = llama_perf_context(ctx_dft);
+        return (d.n_p_eval == 1 ? 0 : d.n_p_eval) + d.n_eval;
+    };
+    const int32_t n_dft_init = n_dft();
+
+    // sequence 1 reads the prompt backwards, so the two differ
+    auto tok = [&](const llama_seq_id s, const int i) { return s == 0 ? tokens[i] : tokens[n_prompt - 1 - i]; };
+
+    // one call: [a, b) of each listed sequence
+    auto call = [&](const std::vector<llama_seq_id> & seqs, const int a, const int b) {
+        common_batch batch(ctx_tgt);
+        for (const llama_seq_id s : seqs) {
+            for (int i = a; i < b; ++i) {
+                batch.add(tok(s, i), i, s, i + 1 == n_prompt);
+            }
+        }
+        if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            throw std::runtime_error("failed to decode a prompt call");
+        }
+        if (manual && seqs.size() == 1) {
+            if (b == 96) {
+                std::vector<uint8_t> h((size_t) n_embd*sizeof(float));
+                llama_synchronize(ctx_tgt);
+                if (!llama_get_embeddings_nextn_rows(ctx_tgt, llama_get_embeddings_nextn_row0(ctx_tgt) + (b - a - 1), 1, (float *) h.data())) {
+                    std::memcpy(h.data(), llama_get_embeddings_nextn_ith(ctx_tgt, b - a - 1), h.size());
+                }
+                common_speculative_set_state(spec.get(), seqs[0], h);
+            }
+            return;
+        }
+        for (const llama_seq_id s : seqs) {
+            common_speculative_set_prompt_left(spec.get(), s, n_prompt - b);
+        }
+        if (!common_speculative_process(spec.get(), batch)) {
+            throw std::runtime_error("the driver failed on a prompt call");
+        }
+    };
+
+    if (alt) {
+        for (int a = 0; a < 96; a += 32) {
+            call({ 0 }, a, a + 32);
+            call({ 1 }, a, a + 32);
+        }
+        call({ 0, 1 }, 96, 128);
+        call({ 0, 1 }, 128, 160);
+    } else {
+        for (int a = 0; a < n_prompt; a += 32) {
+            call({ 0, 1 }, a, a + 32);
+        }
+    }
+    common_speculative_flush(spec.get());
+
+    mtp_tail2_run run;
+    run.n_dft = n_dft() - n_dft_init;
+    for (llama_seq_id s = 0; s < 2; ++s) {
+        run.state[s].resize(llama_state_seq_get_size(ctx_dft, s));
+        llama_state_seq_get_data(ctx_dft, run.state[s].data(), run.state[s].size(), s);
+        common_speculative_get_state(spec.get(), s, run.spec[s]);
+    }
     spec.reset();
     return run;
 }
@@ -3521,12 +3727,21 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
     const mtp_tail_arm arm_ic_off  = { "incall off",   nullptr, false, true,  true  };
     const mtp_tail_arm arm_ic_on   = { "incall on",    "64",    false, true,  true  };
     const mtp_tail_arm arm_ic_ckpt = { "incall ckpt",  "64",    true,  true,  true  };
+    // q27-87 review M3: with LLAMA_MTP_CATCHUP_OVERLAP=1 (a), the h rows on the host, and the references the left-out
+    // catch-ups must match (e): the draft from 96 (on, incall ckpt) or from 32 (incall on) paired as the target left it
+    const mtp_tail_arm arm_on_ov   = { "on overlap",   "64",    false, true,  false, true  };
+    const mtp_tail_arm arm_icc_ov  = { "ic ckpt ov",   "64",    true,  true,  true,  true  };
+    const mtp_tail_arm arm_on_host = { "on host",      "64",    false, true,  false, false, true };
+    const mtp_tail_arm arm_man     = { "ref 96",       nullptr, false, false, false, false, false, 96 };
+    const mtp_tail_arm arm_man_h   = { "ref 96 host",  nullptr, false, false, false, false, true,  96 };
+    const mtp_tail_arm arm_man_ic  = { "ref 32 ic",    nullptr, false, false, true,  false, false, 32 };
+    const mtp_tail_arm arm_man_icc = { "ref 96 ic",    nullptr, false, false, true,  false, false, 96 };
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
     common_log_flush(common_log_main());
-    LOG("|%10s|%13s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%s\n", "Model arch.", "Config", "Off", "No hint", "On", "Shortlist",
-            "Incall", "Ic ckpt", "Dft toks", "Status");
+    LOG("|%10s|%13s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%s\n", "Model arch.", "Config", "Off", "No hint", "On",
+            "Shortlist", "Incall", "Ic ckpt", "Pend h", "Ref", "Overlap", "Cont", "2 seqs", "Dft toks", "Status");
 
     for (const llm_arch & arch : llama_arch_all()) {
         // qwen35: the 27B's arch, whose draft memory is a plain attention KV (mtp_on_hybrid_qwen)
@@ -3542,8 +3757,8 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
         try {
             model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, /*load_mtp*/ true);
         } catch (const std::exception & err) {
-            LOG("|%10s|%13s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|\033[1;31mERROR\033[0m (model load: %s)\n",
-                    llama_arch_name(arch), "", "", "", "", "", "", "", "", err.what());
+            LOG("|%10s|%13s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|\033[1;31mERROR\033[0m (model load: %s)\n",
+                    llama_arch_name(arch), "", "", "", "", "", "", "", "", "", "", "", "", "", err.what());
             n_tests++;
             n_failed++;
             continue;
@@ -3563,7 +3778,8 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                     log_pause()  { common_log_pause(common_log_main()); }
                     ~log_pause() { common_log_resume(common_log_main()); }
                 };
-                mtp_tail_run ref, off, nohint, on, ic_off, ic_on, ic_ckpt;
+                mtp_tail_run ref, off, nohint, on, ic_off, ic_on, ic_ckpt, on_ov, icc_ov, on_host, man, man_h, man_ic, man_icc;
+                mtp_tail2_run s2_alt, s2_ref, s2_mix;
                 {
                     log_pause pause;
                     ref     = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_ref);
@@ -3573,6 +3789,16 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                     ic_off  = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_ic_off);
                     ic_on   = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_ic_on);
                     ic_ckpt = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_ic_ckpt);
+                    on_ov   = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_on_ov);
+                    icc_ov  = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_icc_ov);
+                    on_host = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_on_host);
+                    man     = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_man);
+                    man_h   = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_man_h);
+                    man_ic  = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_man_ic);
+                    man_icc = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_man_icc);
+                    s2_alt  = mtp_tail_seq2(model.get(), tokens, cfg, true,  false);
+                    s2_ref  = mtp_tail_seq2(model.get(), tokens, cfg, true,  true);
+                    s2_mix  = mtp_tail_seq2(model.get(), tokens, cfg, false, false);
                 }
 
                 auto fail = [&](const char * what) {
@@ -3635,12 +3861,55 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                     (ic_ckpt.ckpt_empty_seq && ic_ckpt.pos_max_ckpt == -1 || fail("incall ckpt: the draft part was not the empty sequence's")) &&
                     (ic_ckpt.n_dft_reread == 64 && ic_ckpt.pos_max_reread == 159 || fail("incall ckpt: the draft after the re-read"));
 
+                // q27-87 review M1/M2: the driver's state saved with the checkpoint is the target's h at its last token
+                // (get_state between calls, get_state_at inside one), and the first catch-up that runs pairs its first
+                // token with the target's h at the token before it (pend_before[k]: before the call after h_last[k])
+                auto same_h = [](const std::vector<uint8_t> & s, const std::vector<float> & h) {
+                    return !h.empty() && s.size() == h.size()*sizeof(float) && memcmp(s.data(), h.data(), s.size()) == 0;
+                };
+                const mtp_tail_run * const driven[] = { &ref, &off, &nohint, &on, &ic_off, &ic_on, &ic_ckpt, &on_ov, &icc_ov, &on_host };
+                bool h_ok = true;
+                for (const mtp_tail_run * r : driven) {
+                    h_ok = h_ok &&
+                        (same_h(r->spec_ckpt, r->h_ckpt) || fail("M1/M2: the checkpoint's driver state is not the target's h at it")) &&
+                        (r->pend_before.size() == 4 && r->h_last.size() == 5 && same_h(r->pend_before[2], r->h_last[2]) ||
+                            fail("M1: the first catch-up that runs (at 96) does not pair with the target's h at 95"));
+                }
+                h_ok = h_ok && (same_h(ic_on.pend_before[0], ic_on.h_last[0]) ||
+                        fail("M1: incall on's first catch-up (at 32) does not pair with the target's h at 31"));
+
+                // M3e: a left-out catch-up as the reference that pairs the first token run with the target's h (the
+                // shortlist excepted: the reference's list lacks the ids of the calls it did not process)
+                const bool ref_ok = tc.shortlist != nullptr || (
+                    (same_run(on, man)          || fail("M3e: on differs from its reference")) &&
+                    (same_run(on_host, man_h)   || fail("M3e: on, host rows, differs from its reference")) &&
+                    (same_run(ic_on, man_ic)    || fail("M3e: incall on differs from its reference")) &&
+                    (same_run(ic_ckpt, man_icc) || fail("M3e: incall ckpt differs from its reference")));
+                // M3a: LLAMA_MTP_CATCHUP_OVERLAP=1 leaves every byte as the immediate catch-up
+                const bool ov_ok =
+                    (same_run(on, on_ov) && on.spec_ckpt == on_ov.spec_ckpt || fail("M3a: on with overlap differs")) &&
+                    (same_run(ic_ckpt, icc_ov) && ic_ckpt.spec_ckpt == icc_ov.spec_ckpt || fail("M3a: incall ckpt with overlap differs"));
+                // M3d: a cached continuation (the draft holds T..n_past-1) catches up over every call, hints or not
+                bool cont_ok = true;
+                for (const mtp_tail_run * r : driven) {
+                    cont_ok = cont_ok && (r->n_dft_cont == 80 || fail("M3d: a continuation's catch-up was left out"));
+                }
+                // M3c: two sequences; single calls left out as with one, a mixed call never
+                const bool s2_ok =
+                    (s2_alt.n_dft == 128 || fail("M3c: alt, the draft's tokens")) &&
+                    (s2_mix.n_dft == 320 || fail("M3c: mixed calls were left out")) &&
+                    (s2_alt.state[0] == s2_ref.state[0] && s2_alt.state[1] == s2_ref.state[1] &&
+                     s2_alt.spec[0] == s2_ref.spec[0] && s2_alt.spec[1] == s2_ref.spec[1] || fail("M3c: alt differs from its reference"));
+
                 char min_str[32];
                 snprintf(min_str, sizeof(min_str), "%d/%d", (int) on.n_dft_prompt, (int) ic_ckpt.n_dft_prompt);
-                LOG("%9s|%9s|%9s|%9s|%9s|%9s|%9s|", off_ok ? "ok" : "BAD", nohint_ok ? "ok" : "BAD", on_ok ? "ok" : "BAD",
-                        tc.shortlist == nullptr ? "-" : short_ok ? "ok" : "BAD", ic_ok ? "ok" : "BAD", ic_ckpt_ok ? "ok" : "BAD", min_str);
+                LOG("%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|%9s|", off_ok ? "ok" : "BAD", nohint_ok ? "ok" : "BAD", on_ok ? "ok" : "BAD",
+                        tc.shortlist == nullptr ? "-" : short_ok ? "ok" : "BAD", ic_ok ? "ok" : "BAD", ic_ckpt_ok ? "ok" : "BAD",
+                        h_ok ? "ok" : "BAD", tc.shortlist != nullptr ? "-" : ref_ok ? "ok" : "BAD", ov_ok ? "ok" : "BAD",
+                        cont_ok ? "ok" : "BAD", s2_ok ? "ok" : "BAD", min_str);
 
-                if (off_ok && nohint_ok && on_ok && short_ok && ic_ok && ic_ckpt_ok && pos_ok && (tc.shortlist == nullptr || on.short_size > 0)) {
+                if (off_ok && nohint_ok && on_ok && short_ok && ic_ok && ic_ckpt_ok && pos_ok && h_ok && ref_ok && ov_ok &&
+                        cont_ok && s2_ok && (tc.shortlist == nullptr || on.short_size > 0)) {
                     status = "\033[1;32mOK\033[0m";
                 } else {
                     n_failed++;
