@@ -716,7 +716,7 @@ def sc_s4(run):
     new_main(run, first=sz(400))
     rs = sys_rev(run)
     r1 = rs + run.toks(sz(600))
-    r2 = rs + run.toks(sz(600) + 7)  # a different length: on the hybrid both would give prompt_n 4003 on slot 1
+    r2 = rs + run.toks(sz(600) + 7)  # the same length gives the same prompt_n on a hybrid (full re-read, no checkpoint below the shared prefix)
     out = run.send_pair(("rev1", "rev1", r1, GEN), ("rev2", "rev2", r2))
     _check_held(run, "rev2", out[1])
 
@@ -724,11 +724,11 @@ def sc_s4(run):
 def sc_s4b(run):
     """Three fresh reviews: R2 and R3 sent while R1 is busy and the main idle. Neither may take the main's slot; both
     wait for R1's slot (the hold) and are served in arrival order (a release requeues every deferred task in FIFO
-    order: R2 runs, R3 is held again until R2's release). R3 is a few tokens longer than R2, so its prompt_n differs
-    and its log lines can be told from R2's."""
+    order: R2 runs, R3 is held again until R2's release). The three differ in length (+0, +7, +14), so each has its own prompt_n
+    on a hybrid and its log lines can be told apart."""
     new_main(run, first=sz(400))
     rs = sys_rev(run)
-    revs = [(f"rev{i}", f"rev{i}", rs + run.toks(sz(600) + (7 if i == 3 else 0))) for i in (1, 2, 3)]
+    revs = [(f"rev{i}", f"rev{i}", rs + run.toks(sz(600) + 7 * (i - 1))) for i in (1, 2, 3)]
     out = run.send_concurrent([revs[0] + (GEN,)] + revs[1:])
     _check_held(run, "rev2", out[1])
     _check_held(run, "rev3", out[2])
@@ -868,32 +868,30 @@ def _wait_log(run, pattern, timeout=60):
 DEFER_ANY = re.compile(r"deferred: [^\n]*, task (\d+)")
 
 
-def _task_of(run, resp, held=None):
+def _task_of(run, resp):
     """The server's task id for an answered request: the one print_timing line on its slot with its prompt_n (task
-    ids are not request ordinals, /slots polls take ids too). If several lines match, the one whose task id is in
-    `held` (the deferred tasks), when exactly one is. None if no line, or still more than one."""
+    ids are not request ordinals, /slots polls take ids too). None if no line, or more than one: an ambiguous tie
+    never passes, so a request that must be tied needs a prompt length no other request on its slot shares."""
     pn = (resp.get("timings") or {}).get("prompt_n")
     pat = re.compile(rf"id +{resp['id_slot']} \| task (\d+) \| prompt eval time = +[\d.]+ ms / +{pn} tokens")
     ids = [int(x) for x in pat.findall(run.server.log_text())]
-    if len(ids) > 1 and held:
-        ids = [i for i in ids if i in held]
     return ids[0] if len(ids) == 1 else None
 
 
-def _no_log(run, what):
+def _no_log(run, what, label=""):
     """Under SLOTPICK_URL the suite launched no server and has no log: say so, never fail on it."""
     if run.server.launched:
         return False
-    run.note({"label": what, "info": f"{what} not checked: no server log under SLOTPICK_URL"})
+    run.note({"label": what, "info": f"{what} {label} not checked: no server log under SLOTPICK_URL"})
     return True
 
 
 def _check_held(run, label, resp, pattern=DEFER_ANY):
     """Review L6: the request was deferred, and a deferral line names its task (not just any deferral in the log)."""
-    if _no_log(run, "L6"):
+    if _no_log(run, "L6", label):
         return None
     held = sorted({int(x) for x in pattern.findall(run.server.log_text())})
-    tid = _task_of(run, resp, set(held))
+    tid = _task_of(run, resp)
     if tid is None:
         run.problems.append(f"{label}: no unique prompt eval line on slot {resp['id_slot']} for prompt_n "
                             f"{(resp.get('timings') or {}).get('prompt_n')}: cannot tie it to a task")
@@ -1359,12 +1357,80 @@ _S4_RIG_LOG = """\
 """
 
 
-def test_check_held_ties_rev2_by_deferral_set():
-    """Several lines share slot and prompt_n: the one whose task id was deferred is the request's task."""
+def test_check_held_three_4003_lines_is_a_problem():
+    """Three lines share slot and prompt_n (tasks 156, 159, 322): the response cannot be tied, which must fail."""
     run = _StubRun(_S4_RIG_LOG)
     tid = _check_held(run, "rev2", {"id_slot": 1, "timings": {"prompt_n": 4003}})
+    assert tid is None
+    assert len(run.problems) == 1 and "no unique prompt eval line" in run.problems[0]
+
+
+def test_check_held_unique_prompt_n_ties_to_task_159():
+    """rev2 at a distinct length (prompt_n 4010): its one line is task 159, which a deferral line names."""
+    log = _S4_RIG_LOG.replace("task 159 | prompt eval time =    7008.65 ms /  4003", "task 159 | prompt eval time =    7008.65 ms /  4010")
+    run = _StubRun(log)
+    tid = _check_held(run, "rev2", {"id_slot": 1, "timings": {"prompt_n": 4010}})
     assert tid == 159
     assert run.problems == []
+
+
+def test_check_held_wrong_deferral_is_a_problem():
+    """The response's own task (156) was never deferred; another task (159) was: L6 must not pass."""
+    log = _S4_RIG_LOG.replace("task 159 | prompt eval time =    7008.65 ms /  4003", "task 159 | prompt eval time =    7008.65 ms /  4010")
+    run = _StubRun(log)
+    tid = _check_held(run, "rev2", {"id_slot": 1, "timings": {"prompt_n": 4003}, "id": "x"})
+    # prompt_n 4003 on slot 1 is now tasks 156 and 322: ambiguous, a problem either way
+    assert tid is None and run.problems
+    log2 = "\n".join(l for l in _S4_RIG_LOG.splitlines() if "task 322" not in l and "task 159 | prompt" not in l) + "\n"
+    run = _StubRun(log2)
+    tid = _check_held(run, "rev2", {"id_slot": 1, "timings": {"prompt_n": 4003}})
+    assert tid == 156
+    assert len(run.problems) == 1 and "no deferral line names its task 156" in run.problems[0]
+
+
+def test_task_of_exactly_one_match_else_none():
+    run = _StubRun(_S4_RIG_LOG)
+    assert _task_of(run, {"id_slot": 1, "timings": {"prompt_n": 4003}}) is None
+    assert _task_of(run, {"id_slot": 0, "timings": {"prompt_n": 4003}}) is None
+
+
+def test_no_log_note_carries_the_label():
+    run = _StubRun("", launched=False)
+    _check_held(run, "rev2", {"id_slot": 1, "timings": {"prompt_n": 1}})
+    _check_held(run, "rev3", {"id_slot": 1, "timings": {"prompt_n": 1}})
+    assert "rev2" in run.notes[0]["info"] and "rev3" in run.notes[1]["info"]
+
+
+def test_s4b_reviews_have_distinct_lengths(monkeypatch):
+    """Three concurrent reviews, three prompt_n: a hybrid re-reads each in full, so equal lengths tie to nothing."""
+    sent = {}
+    run = _StubRun("")
+    run.toks = lambda n: [7] * n
+    run.send_concurrent = lambda reqs, **k: sent.update(reqs=reqs) or [{"_t": (0, 1)}] * 3
+    monkeypatch.setattr(sys.modules[__name__], "new_main", lambda *a, **k: None)
+    monkeypatch.setattr(sys.modules[__name__], "sys_rev", lambda r: [1, 2, 3])
+    monkeypatch.setattr(sys.modules[__name__], "_check_held", lambda *a, **k: None)
+    sc_s4b(run)
+    lens = [len(r[2]) for r in sent["reqs"]]
+    assert len(set(lens)) == 3
+
+
+def test_s17_requests_have_distinct_lengths(monkeypatch):
+    """S17's two concurrent main requests and the tiny one differ in length."""
+    sent = {}
+    run = _StubRun("")
+    run.rng = random.Random(1)
+    run.rand = lambda lo, hi: lo
+    run.toks = lambda n: [7] * n
+    run.send = lambda label, tag, prompt, *a, **k: sent.setdefault("tiny", prompt) and {}
+    run.send_concurrent = lambda reqs, **k: sent.update(reqs=reqs) or [{}, {"tokens": []}]
+    fake = Conv(run, "main", [1] * 50)
+    fake.turn = lambda label, add: None
+    monkeypatch.setattr(sys.modules[__name__], "new_main", lambda *a, **k: fake)
+    monkeypatch.setattr(sys.modules[__name__], "_check_held", lambda *a, **k: None)
+    sc_s17(run)
+    lens = [len(r[2]) for r in sent["reqs"]] + [len(sent["tiny"])]
+    assert len(set(lens)) == 3
 
 
 def test_check_held_url_mode_has_no_log():
