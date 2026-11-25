@@ -2469,7 +2469,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // pending_h after a left-out call: its last h row, as catch_up leaves it. Read at once (a sync) when the next call
     // may run its catch-up: its hint may fall below N, or without _CKPT it may carry an in-call checkpoint's fill. Else
     // the row stays in the target's rows (h_unread: dev row, or host index) for get_state until the next process();
-    // a catch-up that runs after it was lost (a second slot's call, no hint) pairs a stale row: n_tail_stale counts them
+    // a catch-up that runs after it was lost (a second slot's call, no hint) pairs a stale row: n_tail_stale counts them.
+    // TRAP: nothing here sees the target's next decode, so get_state reads the right row only before it (the server's
+    // create_checkpoint runs right after the call's process(), save_slot_draft and pipe_step after a generation step)
     std::vector<int64_t>     h_unread;     // [n_seq] -1 = none
     std::vector<uint8_t>     h_stale;      // [n_seq] pending_h lost its left-out call's row
     uint64_t                 n_tail_stale = 0;

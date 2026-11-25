@@ -3732,6 +3732,9 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
     const mtp_tail_arm arm_on_ov   = { "on overlap",   "64",    false, true,  false, true  };
     const mtp_tail_arm arm_icc_ov  = { "ic ckpt ov",   "64",    true,  true,  true,  true  };
     const mtp_tail_arm arm_on_host = { "on host",      "64",    false, true,  false, false, true };
+    // _CKPT with the checkpoint between calls: the left-out call ending at 64 leaves its row unread, for get_state
+    const mtp_tail_arm arm_on_ck   = { "on ckpt",      "64",    true,  true,  false };
+    const mtp_tail_arm arm_on_ck_h = { "on ckpt host", "64",    true,  true,  false, false, true };
     const mtp_tail_arm arm_man     = { "ref 96",       nullptr, false, false, false, false, false, 96 };
     const mtp_tail_arm arm_man_h   = { "ref 96 host",  nullptr, false, false, false, false, true,  96 };
     const mtp_tail_arm arm_man_ic  = { "ref 32 ic",    nullptr, false, false, true,  false, false, 32 };
@@ -3778,7 +3781,8 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                     log_pause()  { common_log_pause(common_log_main()); }
                     ~log_pause() { common_log_resume(common_log_main()); }
                 };
-                mtp_tail_run ref, off, nohint, on, ic_off, ic_on, ic_ckpt, on_ov, icc_ov, on_host, man, man_h, man_ic, man_icc;
+                mtp_tail_run ref, off, nohint, on, ic_off, ic_on, ic_ckpt, on_ov, icc_ov, on_host, on_ck, on_ck_h, man, man_h,
+                        man_ic, man_icc;
                 mtp_tail2_run s2_alt, s2_ref, s2_mix;
                 {
                     log_pause pause;
@@ -3792,6 +3796,8 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                     on_ov   = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_on_ov);
                     icc_ov  = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_icc_ov);
                     on_host = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_on_host);
+                    on_ck   = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_on_ck);
+                    on_ck_h = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_on_ck_h);
                     man     = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_man);
                     man_h   = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_man_h);
                     man_ic  = mtp_tail_sequence(model.get(), tokens, cfg, tc.shortlist, arm_man_ic);
@@ -3820,7 +3826,9 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                         a.state_prompt == b.state_prompt && a.spec_prompt == b.spec_prompt &&
                         a.state_end == b.state_end && a.spec_end == b.spec_end &&
                         a.drafts == b.drafts && same_f(a.probs, b.probs) &&
-                        a.short_size == b.short_size && a.short_ids == b.short_ids;
+                        a.short_size == b.short_size && a.short_ids == b.short_ids &&
+                        a.n_dft_cont == b.n_dft_cont && a.pos_max_cont == b.pos_max_cont &&
+                        a.state_cont == b.state_cont && a.spec_cont == b.spec_cont;
                 };
 
                 // off: the hint changes nothing, and with the switch on a missing hint changes nothing
@@ -3867,7 +3875,8 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                 auto same_h = [](const std::vector<uint8_t> & s, const std::vector<float> & h) {
                     return !h.empty() && s.size() == h.size()*sizeof(float) && memcmp(s.data(), h.data(), s.size()) == 0;
                 };
-                const mtp_tail_run * const driven[] = { &ref, &off, &nohint, &on, &ic_off, &ic_on, &ic_ckpt, &on_ov, &icc_ov, &on_host };
+                const mtp_tail_run * const driven[] = { &ref, &off, &nohint, &on, &ic_off, &ic_on, &ic_ckpt, &on_ov, &icc_ov, &on_host,
+                    &on_ck, &on_ck_h };
                 bool h_ok = true;
                 for (const mtp_tail_run * r : driven) {
                     h_ok = h_ok &&
@@ -3883,6 +3892,8 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                 const bool ref_ok = tc.shortlist != nullptr || (
                     (same_run(on, man)          || fail("M3e: on differs from its reference")) &&
                     (same_run(on_host, man_h)   || fail("M3e: on, host rows, differs from its reference")) &&
+                    (same_run(on_ck, man)       || fail("M3e: on ckpt differs from its reference")) &&
+                    (same_run(on_ck_h, man_h)   || fail("M3e: on ckpt, host rows, differs from its reference")) &&
                     (same_run(ic_on, man_ic)    || fail("M3e: incall on differs from its reference")) &&
                     (same_run(ic_ckpt, man_icc) || fail("M3e: incall ckpt differs from its reference")));
                 // M3a: LLAMA_MTP_CATCHUP_OVERLAP=1 leaves every byte as the immediate catch-up
