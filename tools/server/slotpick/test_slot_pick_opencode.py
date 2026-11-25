@@ -34,6 +34,7 @@ import random
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -715,7 +716,7 @@ def sc_s4(run):
     new_main(run, first=sz(400))
     rs = sys_rev(run)
     r1 = rs + run.toks(sz(600))
-    r2 = rs + run.toks(sz(600))
+    r2 = rs + run.toks(sz(600) + 7)  # a different length: on the hybrid both would give prompt_n 4003 on slot 1
     out = run.send_pair(("rev1", "rev1", r1, GEN), ("rev2", "rev2", r2))
     _check_held(run, "rev2", out[1])
 
@@ -867,19 +868,32 @@ def _wait_log(run, pattern, timeout=60):
 DEFER_ANY = re.compile(r"deferred: [^\n]*, task (\d+)")
 
 
-def _task_of(run, resp):
+def _task_of(run, resp, held=None):
     """The server's task id for an answered request: the one print_timing line on its slot with its prompt_n (task
-    ids are not request ordinals, /slots polls take ids too). None if no line or more than one matches."""
+    ids are not request ordinals, /slots polls take ids too). If several lines match, the one whose task id is in
+    `held` (the deferred tasks), when exactly one is. None if no line, or still more than one."""
     pn = (resp.get("timings") or {}).get("prompt_n")
     pat = re.compile(rf"id +{resp['id_slot']} \| task (\d+) \| prompt eval time = +[\d.]+ ms / +{pn} tokens")
-    ids = pat.findall(run.server.log_text())
-    return int(ids[0]) if len(ids) == 1 else None
+    ids = [int(x) for x in pat.findall(run.server.log_text())]
+    if len(ids) > 1 and held:
+        ids = [i for i in ids if i in held]
+    return ids[0] if len(ids) == 1 else None
+
+
+def _no_log(run, what):
+    """Under SLOTPICK_URL the suite launched no server and has no log: say so, never fail on it."""
+    if run.server.launched:
+        return False
+    run.note({"label": what, "info": f"{what} not checked: no server log under SLOTPICK_URL"})
+    return True
 
 
 def _check_held(run, label, resp, pattern=DEFER_ANY):
     """Review L6: the request was deferred, and a deferral line names its task (not just any deferral in the log)."""
-    tid = _task_of(run, resp)
+    if _no_log(run, "L6"):
+        return None
     held = sorted({int(x) for x in pattern.findall(run.server.log_text())})
+    tid = _task_of(run, resp, set(held))
     if tid is None:
         run.problems.append(f"{label}: no unique prompt eval line on slot {resp['id_slot']} for prompt_n "
                             f"{(resp.get('timings') or {}).get('prompt_n')}: cannot tie it to a task")
@@ -890,6 +904,8 @@ def _check_held(run, label, resp, pattern=DEFER_ANY):
 
 def _check_no_pick_before_defer(run, tag):
     """Review L2: a pick line is logged only for a task that launches; a pool-deferred task leaves none."""
+    if _no_log(run, "L2"):
+        return
     seq = re.findall(r"selected slot by|launch_slot_: |deferred: pool", run.server.log_text())
     bad = sum(1 for i, x in enumerate(seq)
               if x == "selected slot by" and (i + 1 == len(seq) or seq[i + 1] != "launch_slot_: "))
@@ -1307,3 +1323,69 @@ def gguf_arch(path):
                 return string()
             skip(t)
     return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# offline checks of the log-tie helpers (no server), from the failed rig run of 830e797bb
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class _StubServer:
+    def __init__(self, log, launched=True):
+        self.log = log
+        self.launched = launched
+
+    def log_text(self):
+        return self.log
+
+
+class _StubRun:
+    def __init__(self, log, launched=True):
+        self.server = _StubServer(log, launched)
+        self.problems = []
+        self.notes = []
+
+    def note(self, rec):
+        self.notes.append(rec)
+
+
+# the S4 region of the 2026-11-24 rig log (TODO #130), wrapped lines rejoined as the server prints them: rev1 is task
+# 156 and rev2 task 159, both prompt_n 4003 on slot 1; task 322 (a later scenario) also had 4003 on slot 1
+_S4_RIG_LOG = """\
+6.03.959.108 I slot       select: id  0 | task -1 | deferred: would lose 5000, busy 4003, task 159
+6.08.379.876 I slot print_timing: id  1 | task 156 | prompt eval time =    7100.27 ms /  4003 tokens (    1.77 ms per token,   563.78 tokens per second)
+6.16.773.547 I slot print_timing: id  1 | task 159 | prompt eval time =    7008.65 ms /  4003 tokens (    1.75 ms per token,   571.15 tokens per second)
+11.08.279.231 I slot print_timing: id  1 | task 322 | prompt eval time =    8897.57 ms /  4003 tokens (    2.22 ms per token,   449.90 tokens per second)
+"""
+
+
+def test_check_held_ties_rev2_by_deferral_set():
+    """Several lines share slot and prompt_n: the one whose task id was deferred is the request's task."""
+    run = _StubRun(_S4_RIG_LOG)
+    tid = _check_held(run, "rev2", {"id_slot": 1, "timings": {"prompt_n": 4003}})
+    assert tid == 159
+    assert run.problems == []
+
+
+def test_check_held_url_mode_has_no_log():
+    """SLOTPICK_URL: no server log, so L6 cannot be checked; that is a note, never a problem."""
+    run = _StubRun("", launched=False)
+    resp = {"id_slot": 1, "timings": {"prompt_n": 4003}}
+    assert _check_held(run, "rev2", resp) is None
+    _check_no_pick_before_defer(run, "S4")
+    assert run.problems == []
+    assert run.notes and all("not checked" in n["info"] for n in run.notes)
+
+
+def test_s4_reviews_have_distinct_lengths(monkeypatch):
+    """Both S4 reviews at the same length gave the same prompt_n on the hybrid, so their log lines were alike."""
+    sent = {}
+    run = _StubRun("")
+    run.rng = random.Random(1)
+    run.toks = lambda n: [7] * n
+    run.send_pair = lambda a, b: sent.update(a=a, b=b) or [{}, {}]
+    monkeypatch.setattr(sys.modules[__name__], "new_main", lambda *a, **k: None)
+    monkeypatch.setattr(sys.modules[__name__], "sys_rev", lambda r: [1, 2, 3])
+    monkeypatch.setattr(sys.modules[__name__], "_check_held", lambda *a, **k: None)
+    sc_s4(run)
+    assert len(sent["a"][2]) != len(sent["b"][2])
