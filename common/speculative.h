@@ -318,6 +318,12 @@ struct common_speculative_store_at {
 void common_speculative_set_cuts(common_speculative * spec, const std::vector<uint32_t> & cuts,
         const std::vector<common_speculative_store_at> & fills);
 
+// LLAMA_MTP_CATCHUP_TAIL=<N> (q27-87): the slot's prompt tokens still to read after the batch given to the next
+// common_speculative_process (that call only, as common_speculative_set_cuts). The draft-mtp driver leaves out the
+// catch-up of a prompt call (no output row) of a sequence whose draft memory is empty while at least N tokens remain;
+// the first call it runs rebuilds the draft from there. Does nothing with the switch off
+void common_speculative_set_prompt_left(common_speculative * spec, llama_seq_id seq_id, int64_t n_left);
+
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 

@@ -2097,6 +2097,25 @@ static int server_yield_mode() {
     return mode;
 }
 
+// q27-87: LLAMA_MTP_CATCHUP_TAIL=<N> (the draft-mtp driver leaves out a fresh prompt's catch-up while N prompt tokens
+// remain, common_speculative_set_prompt_left) and LLAMA_MTP_CATCHUP_TAIL_CKPT=1 (also over in-call checkpoints, whose
+// draft part is then the empty draft sequence's state, ckpt_incall_finish_dft)
+static bool server_catchup_tail() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_MTP_CATCHUP_TAIL");
+        return env != nullptr && atoi(env) > 0;
+    }();
+    return on;
+}
+
+static bool server_catchup_tail_ckpt() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_MTP_CATCHUP_TAIL_CKPT");
+        return server_catchup_tail() && env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
 // the tasks the queue's worker takes during a yield (process_single_task declines every other): reads of the server state
 static bool server_task_yield_takes(server_task_type type) {
     return type == SERVER_TASK_TYPE_METRICS || type == SERVER_TASK_TYPE_SLOT_GET;
@@ -4554,6 +4573,14 @@ private:
         }
         server_slot & slot = *sp;
         auto & cur = *ck;
+
+        // q27-87 (LLAMA_MTP_CATCHUP_TAIL_CKPT): the call's catch-up was left out and the draft's sequence is empty: its
+        // part is the empty sequence's state, as create_checkpoint saves it between calls (a restore leaves it empty)
+        if (server_catchup_tail_ckpt() && llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) < 0) {
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+            return;
+        }
 
         std::vector<uint8_t> blob(llama_state_seq_store_at_get(ctx_dft, nullptr, 0, slot.id, cur.store, nullptr, nullptr));
         const size_t n_host = blob.empty() ? 0 : llama_state_seq_store_get_size_host(ctx_dft, slot.id, cur.store);
@@ -7799,6 +7826,20 @@ private:
             // also when it waits for the next call)
             if (incall && ctx_dft != nullptr) {
                 common_speculative_set_cuts(spec.get(), incall_view_cuts, incall_dft_fills);
+            }
+            // q27-87: the prompt tokens left after this call, when one slot alone reads a prompt (as the C703 flush)
+            if (server_catchup_tail()) {
+                const server_slot * sp = nullptr;
+                int n_busy = 0;
+                for (const auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        n_busy++;
+                        sp = &slot;
+                    }
+                }
+                if (n_busy == 1 && sp->state == SLOT_STATE_PROCESSING_PROMPT && sp->task) {
+                    common_speculative_set_prompt_left(spec.get(), sp->id, sp->task->n_tokens() - sp->prompt.n_tokens());
+                }
             }
 
             bool ok = true;
