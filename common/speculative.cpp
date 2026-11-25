@@ -2464,6 +2464,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<llama_token> short_hold;   // the left-out calls' shortlist ids, in first-seen order
     std::vector<uint8_t>     short_held;   // [n_vocab] whether an id is in short_hold
     uint64_t                 n_tail_skipped = 0;
+    uint64_t                 n_tail_run     = 0; // left out since the last catch-up that ran
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2934,7 +2935,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
                 n_tail_skipped++;
+                n_tail_run++;
                 return true;
+            }
+            if (n_tail_run > 0) {
+                SPC_INF("LLAMA_MTP_CATCHUP_TAIL: %" PRIu64 " prompt calls' catch-ups left out, the draft starts at pos %d "
+                        "(%" PRIu64 " left out since the start)\n", n_tail_run, (int) batch_in.tokens[0].pos[0], n_tail_skipped);
+                n_tail_run = 0;
             }
         }
 

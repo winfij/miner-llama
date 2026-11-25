@@ -3179,6 +3179,8 @@ struct mtp_tail_run {
     // part's; so where the draft starts shows in the tokens its catch-ups decode (n_p_eval + n_eval)
     int32_t                  n_dft_prompt   = -1; // draft tokens decoded over the prompt
     int32_t                  n_dft_reread   = -1; // and over the re-read
+    llama_pos                pos_min_prompt = -2; // the draft's first position after the prompt (a plain KV draft: qwen35)
+    llama_pos                pos_min_reread = -2; // and after the re-read
     llama_pos                pos_max_prompt = -2; // the draft's sequence after the prompt
     llama_pos                pos_max_ckpt   = -2; // where the checkpoint was taken (-1: empty)
     llama_pos                pos_max_reread = -2; // after the re-read
@@ -3429,6 +3431,7 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
 
     read({ 32, 64, 96, 128, 160 }, true);
     run.n_dft_prompt   = n_dft() - n_dft_init;
+    run.pos_min_prompt = llama_memory_seq_pos_min(mem_dft(), 0);
     run.logits_prompt  = last_logits();
     run.pos_max_prompt = llama_memory_seq_pos_max(mem_dft(), 0);
     run.state_prompt   = state_dft();
@@ -3461,6 +3464,7 @@ static mtp_tail_run mtp_tail_sequence(llama_model * model, const std::vector<lla
     const int32_t n_dft0 = n_dft();
     read(arm.incall ? std::vector<int>{ 64, 96, 128, 160 } : std::vector<int>{ 96, 128, 160 }, false);
     run.n_dft_reread   = n_dft() - n_dft0;
+    run.pos_min_reread = llama_memory_seq_pos_min(mem_dft(), 0);
     run.logits_reread  = last_logits();
     run.pos_max_reread = llama_memory_seq_pos_max(mem_dft(), 0);
 
@@ -3525,7 +3529,9 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
             "Incall", "Ic ckpt", "Dft toks", "Status");
 
     for (const llm_arch & arch : llama_arch_all()) {
-        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !mtp_kv_only_arch(arch)) {
+        // qwen35: the 27B's arch, whose draft memory is a plain attention KV (mtp_on_hybrid_qwen)
+        const bool plain_kv = arch == LLM_ARCH_QWEN35;
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !(mtp_kv_only_arch(arch) || plain_kv)) {
             continue;
         }
         const bool moe = moe_mandatory(arch) || moe_implemented(arch);
@@ -3582,6 +3588,7 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                 auto same_run = [&](const mtp_tail_run & a, const mtp_tail_run & b) {
                     return same_f(a.logits_prompt, b.logits_prompt) && same_f(a.logits_reread, b.logits_reread) &&
                         a.n_dft_prompt == b.n_dft_prompt && a.n_dft_reread == b.n_dft_reread &&
+                        a.pos_min_prompt == b.pos_min_prompt && a.pos_min_reread == b.pos_min_reread &&
                         a.pos_max_prompt == b.pos_max_prompt && a.pos_max_ckpt == b.pos_max_ckpt &&
                         a.pos_max_reread == b.pos_max_reread && a.ckpt_empty_seq == b.ckpt_empty_seq &&
                         a.state_prompt == b.state_prompt && a.spec_prompt == b.spec_prompt &&
@@ -3615,6 +3622,12 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                         fail("incall on: the target's logits differ")) &&
                     (ic_on.n_dft_prompt == 128 && !ic_on.ckpt_empty_seq || fail("incall on: the call with the fill was left out")) &&
                     (ic_on.n_dft_reread == 112 && ic_on.pos_max_reread == 159 || fail("incall on: the draft after the re-read"));
+                // a plain KV draft: its first position directly (off 0, on and incall ckpt 96, incall on 32)
+                const bool pos_ok = !plain_kv || (
+                    (off.pos_min_prompt == 0 && off.pos_min_reread == 0 || fail("off: the draft's first position")) &&
+                    (on.pos_min_prompt == 96 && on.pos_min_reread == 96 || fail("on: the draft's first position")) &&
+                    (ic_on.pos_min_prompt == 32 && ic_on.pos_min_reread == 32 || fail("incall on: the draft's first position")) &&
+                    (ic_ckpt.pos_min_prompt == 96 && ic_ckpt.pos_min_reread == 96 || fail("incall ckpt: the draft's first position")));
                 const bool ic_ckpt_ok =
                     (same_f(ic_ckpt.logits_prompt, ic_off.logits_prompt) && same_f(ic_ckpt.logits_reread, ic_off.logits_reread) ||
                         fail("incall ckpt: the target's logits differ")) &&
@@ -3627,7 +3640,7 @@ static int test_mtp_catchup_tail(const std::string & arch_filter, const size_t s
                 LOG("%9s|%9s|%9s|%9s|%9s|%9s|%9s|", off_ok ? "ok" : "BAD", nohint_ok ? "ok" : "BAD", on_ok ? "ok" : "BAD",
                         tc.shortlist == nullptr ? "-" : short_ok ? "ok" : "BAD", ic_ok ? "ok" : "BAD", ic_ckpt_ok ? "ok" : "BAD", min_str);
 
-                if (off_ok && nohint_ok && on_ok && short_ok && ic_ok && ic_ckpt_ok && (tc.shortlist == nullptr || on.short_size > 0)) {
+                if (off_ok && nohint_ok && on_ok && short_ok && ic_ok && ic_ckpt_ok && pos_ok && (tc.shortlist == nullptr || on.short_size > 0)) {
                     status = "\033[1;32mOK\033[0m";
                 } else {
                     n_failed++;
