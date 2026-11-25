@@ -678,6 +678,16 @@ private:
     // computed changes
     bool sched_test_replan = false;
 
+    // env: LLAMA_RESERVE_ONE_SEQ=1 (TODO #141): with a unified KV cache, the shared scheduler's plans over the whole
+    // memory (sched_reserve's last, the one after a memory update, sched_shared_plan) are made from a 1-sequence
+    // n_ubatch graph, the shape of every prompt micro-batch, instead of n_seq_max sequences. sched_reserve's first pp
+    // and its tg reserve keep n_seq_max, so the buffers stay sized for a batch of every sequence
+    bool reserve_one_seq        = false;
+    bool reserve_one_seq_logged = false; // its line in sched_reserve, once per context
+    // the sequences in a plan of the shared scheduler over the whole memory: 1 under LLAMA_RESERVE_ONE_SEQ with a
+    // unified cache (and no DeepSeek V4 compressed cache, which keeps a stream per sequence), else n_seq_max
+    uint32_t n_seqs_plan() const;
+
     // env: LLAMA_MTP_GRAPH_KEEP=1 (C619), an MTP context only: schedulers per size, keyed also by the head's shortlist
     // and the hidden-row carry (gf_res_key), and a per-size scheduler waits only for its own graph in flight
     bool mtp_graph_keep = false;

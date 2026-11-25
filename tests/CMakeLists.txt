@@ -259,6 +259,9 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
         ARGS --models "${FP8_MODEL_DIR}" --kv)
     set_tests_properties(test-fp8-requantize test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-models)
+    # LLAMA_RESERVE_ONE_SEQ (TODO #141): the shared scheduler planned from a 1-sequence graph changes no logit
+    llama_test(test-llama-archs NAME test-llama-archs-reserve-one-seq LABEL "main behavior backend"
+        ARGS --reserve-one-seq -a "^qwen35(moe)?$")
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")

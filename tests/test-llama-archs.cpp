@@ -196,6 +196,9 @@ static void usage(char ** argv) {
     LOG("  --mtp-h-dev              Check that LLAMA_MTP_H_DEV's host and device rows give the MTP draft the same caches and drafts (CPU only)\n");
     LOG("  --mtp-incall-overlap     Check that checkpoints inside a call (C217) give the MTP draft's parts and drafts of separate calls,\n");
     LOG("                           with LLAMA_MTP_CATCHUP_OVERLAP off and on (CPU only)\n");
+    LOG("  --reserve-one-seq        Check that LLAMA_RESERVE_ONE_SEQ plans the shared scheduler from a 1-sequence graph under a\n");
+    LOG("                           unified cache (no re-plan before a 2-sequence batch), is ignored with a split one, and\n");
+    LOG("                           changes no logit (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -5794,6 +5797,318 @@ static int test_kv_seq_rm_time(const std::string & arch_filter, const size_t see
     return n_failed == 0 ? 0 : 1;
 }
 
+// --reserve-one-seq (TODO #141): LLAMA_RESERVE_ONE_SEQ=1 plans the shared scheduler from a 1-sequence n_ubatch graph
+// (the shape of every prompt micro-batch) under a unified KV cache, after the n_seq_max reserves have sized the buffers.
+// It must not change a result, it logs its line once per context, and with a split cache it logs that it is ignored.
+// The re-plans (galloc-trigger lines, LLAMA_UBATCH_TRACE) are counted per phase: R0 seq 0 reads 2,048 tokens in
+// 128-token calls, TG 16 greedy tokens on seq 0, R1 seq 1 reads another 2,048, B2 one call with both sequences' next
+// token (a 2-sequence batch), then seq 1 is removed and R2 reads a fresh 1,024 tokens on it. R2's count is recorded
+// only: on one CPU buffer the allocator re-plans from the graph in hand, so B2 may pin a plan of its own
+struct reserve_one_seq_arm {
+    const char * name;
+    bool         on;
+    bool         unified;
+};
+
+struct reserve_one_seq_run {
+    std::vector<float>       logits;
+    std::vector<llama_token> greedy;
+    int trig[5]      = { 0, 0, 0, 0, 0 }; // R0, TG, R1, B2, R2
+    int warn_on      = 0;
+    int warn_ignored = 0;
+    int reserves     = 0; // sched_reserve runs in the context (its load's and the toggles')
+};
+
+static struct {
+    reserve_one_seq_run * run   = nullptr;
+    int                   phase = -1;
+} g_reserve_one_seq;
+
+static void reserve_one_seq_log(const char * text) {
+    auto & g = g_reserve_one_seq;
+    if (g.run == nullptr) {
+        return;
+    }
+    if (strncmp(text, "galloc-trigger: ", 16) == 0) {
+        if (g.phase >= 0) {
+            g.run->trig[g.phase]++;
+        }
+    } else if (strstr(text, "sched_reserve: reserving") != nullptr) {
+        g.run->reserves++;
+    } else if (strstr(text, "LLAMA_RESERVE_ONE_SEQ: the shared scheduler is planned from a 1-sequence") != nullptr) {
+        g.run->warn_on++;
+    } else if (strstr(text, "LLAMA_RESERVE_ONE_SEQ ignored: the KV cache is split per sequence") != nullptr) {
+        g.run->warn_ignored++;
+    }
+}
+
+// the tokens on seq at positions pos0.., in calls of n_batch tokens, the last token an output (as the server reads a
+// prompt); returns the greedy token of that output and appends its logits
+static llama_token reserve_one_seq_read(llama_context * ctx, const std::vector<llama_token> & tokens, llama_pos pos0,
+        llama_seq_id seq, uint32_t n_batch, reserve_one_seq_run & run) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    for (size_t i0 = 0; i0 < tokens.size(); i0 += n_batch) {
+        const size_t n = std::min<size_t>(n_batch, tokens.size() - i0);
+        common_batch batch(ctx);
+        for (size_t i = 0; i < n; i++) {
+            batch.add(tokens[i0 + i], pos0 + (llama_pos) (i0 + i), seq, i0 + i + 1 == tokens.size());
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            throw std::runtime_error("failed to decode a prompt call");
+        }
+    }
+    const float * l = llama_get_logits_ith(ctx, -1);
+    if (l == nullptr) {
+        throw std::runtime_error("no logits");
+    }
+    run.logits.insert(run.logits.end(), l, l + n_vocab);
+    return (llama_token) (std::max_element(l, l + n_vocab) - l);
+}
+
+static reserve_one_seq_run reserve_one_seq_sequence(llama_model * model, const reserve_one_seq_arm & arm,
+        const std::vector<llama_token> & p0, const std::vector<llama_token> & p1, const std::vector<llama_token> & p2) {
+    const uint32_t n_batch = 128;
+    reserve_one_seq_run run;
+    auto & g = g_reserve_one_seq;
+    g.run   = &run;
+    g.phase = -1;
+
+    test_setenv("LLAMA_RESERVE_ONE_SEQ", arm.on ? "1" : nullptr);
+    llama_context_params p = llama_context_default_params();
+    p.n_ctx           = 8192;
+    p.n_batch         = n_batch;
+    p.n_ubatch        = 64;
+    p.n_seq_max       = 2;
+    p.kv_unified      = arm.unified;
+    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p.type_k          = GGML_TYPE_F16;
+    p.type_v          = GGML_TYPE_F16;
+    p.n_threads       = 4;
+    p.n_threads_batch = 4;
+    llama_context_ptr ctx(llama_init_from_model(model, p));
+    test_setenv("LLAMA_RESERVE_ONE_SEQ", nullptr);
+    if (!ctx) {
+        g.run = nullptr;
+        throw std::runtime_error("failed to create llama context");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    try {
+        // R0
+        g.phase = 0;
+        llama_token t0 = reserve_one_seq_read(ctx.get(), p0, 0, 0, n_batch, run);
+        llama_pos pos0 = (llama_pos) p0.size();
+
+        // TG
+        g.phase = 1;
+        for (int i = 0; i < 16; i++) {
+            run.greedy.push_back(t0);
+            t0 = reserve_one_seq_read(ctx.get(), { t0 }, pos0++, 0, n_batch, run);
+        }
+
+        // R1: sequence 1 (the server's slot 1) alone
+        g.phase = 2;
+        const llama_token t1 = reserve_one_seq_read(ctx.get(), p1, 0, 1, n_batch, run);
+        run.greedy.push_back(t1);
+
+        // B2: both sequences in one call
+        g.phase = 3;
+        {
+            common_batch batch(ctx.get());
+            batch.add(t0, pos0, 0, true);
+            batch.add(t1, (llama_pos) p1.size(), 1, true);
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to decode the 2-sequence batch");
+            }
+            for (int32_t i = 0; i < 2; i++) {
+                const float * l = llama_get_logits_ith(ctx.get(), i);
+                run.logits.insert(run.logits.end(), l, l + n_vocab);
+            }
+        }
+        if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, -1, -1)) {
+            throw std::runtime_error("seq_rm of sequence 1 refused");
+        }
+
+        // R2
+        g.phase = 4;
+        run.greedy.push_back(reserve_one_seq_read(ctx.get(), p2, 0, 1, n_batch, run));
+
+        // two more reserves of the shared scheduler (an embeddings toggle re-reserves at the next decode, as a new
+        // request's sampler set does in the server): the WARN line must still show once per context
+        g.phase = -1;
+        for (bool emb : {true, false}) {
+            llama_set_embeddings(ctx.get(), emb);
+            common_batch batch(ctx.get());
+            batch.add(p2[0], llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 1) + 1, 1, true);
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to decode after an embeddings toggle");
+            }
+        }
+    } catch (...) {
+        g.run = nullptr;
+        throw;
+    }
+    g.phase = -1;
+    ctx.reset();
+    g.run = nullptr;
+    return run;
+}
+
+static int test_reserve_one_seq(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        reserve_one_seq_log(text);
+        if (strncmp(text, "ubatch-trace: ", 14) == 0 || strncmp(text, "decode-trace: ", 14) == 0 ||
+            strncmp(text, "galloc-", 7) == 0 || strncmp(text, "sched-replan: ", 14) == 0) {
+            return;
+        }
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    // the split pair is compared with itself: a split cache lays the cells out per stream, the gate must not change it
+    const reserve_one_seq_arm arms[] = {
+        { "off",       false, true  },
+        { "on",        true,  true  },
+        { "split off", false, false },
+        { "split",     true,  false },
+    };
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    LOG("|%10s|%6s|%24s|%24s|%24s|%24s|%9s|%9s|%s\n", "Model arch.", "MoE", "Re-plans off R0/TG/R1/B2/R2",
+            "on", "split off", "split", "Logits", "Warn", "Status");
+
+    // a training context of 8,192 cells, which the reads fill past many 256-cell steps
+    test_setenv("LLAMA_ARCHS_N_CTX", "8192");
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) {
+                continue;
+            }
+            if (!moe && moe_mandatory(arch)) {
+                continue;
+            }
+            n_tests++;
+            LOG("|%10s|%6s|", llama_arch_name(arch), moe ? "MoE" : "Dense");
+            std::string status;
+            try {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+                const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                const std::vector<llama_token> p0 = get_tokens(2048, n_vocab, seed);
+                const std::vector<llama_token> p1 = get_tokens(2048, n_vocab, seed + 1);
+                const std::vector<llama_token> p2 = get_tokens(1024, n_vocab, seed + 2);
+
+                reserve_one_seq_run runs[4];
+                {
+                    struct log_pause {
+                        log_pause()  { common_log_pause(common_log_main()); }
+                        ~log_pause() { common_log_resume(common_log_main()); }
+                    };
+                    log_pause pause;
+                    for (int i = 0; i < 4; i++) {
+                        runs[i] = reserve_one_seq_sequence(model.get(), arms[i], p0, p1, p2);
+                    }
+                }
+                const reserve_one_seq_run & off = runs[0];
+                const reserve_one_seq_run & on  = runs[1];
+                const reserve_one_seq_run & spo = runs[2];
+                const reserve_one_seq_run & spl = runs[3];
+
+                auto same = [](const reserve_one_seq_run & a, const reserve_one_seq_run & b) {
+                    return !a.logits.empty() && a.logits.size() == b.logits.size() && a.greedy == b.greedy &&
+                        memcmp(a.logits.data(), b.logits.data(), a.logits.size()*sizeof(float)) == 0;
+                };
+                auto max_diff = [](const reserve_one_seq_run & a, const reserve_one_seq_run & b) {
+                    double d = 0.0;
+                    for (size_t i = 0; i < std::min(a.logits.size(), b.logits.size()); i++) {
+                        d = std::max(d, (double) std::fabs(a.logits[i] - b.logits[i]));
+                    }
+                    return d;
+                };
+                const bool same_on  = same(off, on);
+                const bool same_spl = same(spo, spl);
+                const bool warn_ok  = off.warn_on == 0 && off.warn_ignored == 0 && spo.warn_on == 0 && spo.warn_ignored == 0 &&
+                    on.warn_on == 1 && on.warn_ignored == 0 && spl.warn_on == 0 && spl.warn_ignored == 1;
+                // once per context means something only if sched_reserve ran again after the load's
+                const bool again_ok = on.reserves >= 3 && spl.reserves >= 3;
+                // before any 2-sequence batch the 1-sequence plan holds every graph
+                const bool plan_ok  = on.trig[0] == 0 && on.trig[2] == 0;
+
+                char c[4][48];
+                for (int i = 0; i < 4; i++) {
+                    snprintf(c[i], sizeof(c[i]), "%d/%d/%d/%d/%d", runs[i].trig[0], runs[i].trig[1], runs[i].trig[2],
+                            runs[i].trig[3], runs[i].trig[4]);
+                }
+                char w[16];
+                snprintf(w, sizeof(w), "%d/%d/%d", on.warn_on, spl.warn_ignored, off.warn_on + off.warn_ignored + spo.warn_on +
+                        spo.warn_ignored + on.warn_ignored + spl.warn_on);
+                LOG("%24s|%24s|%24s|%24s|%9s|%9s|", c[0], c[1], c[2], c[3], same_on && same_spl ? "identical" : "DIFFERENT", w);
+
+                if (same_on && same_spl && warn_ok && again_ok && plan_ok) {
+                    status = "\033[1;32mOK\033[0m";
+                } else {
+                    n_failed++;
+                    status = "\033[1;31mFAIL\033[0m";
+                    if (!same_on || !same_spl) {
+                        char d[96];
+                        snprintf(d, sizeof(d), " (logits: max abs diff on %g, split %g)", max_diff(off, on), max_diff(spo, spl));
+                        status += d;
+                    } else if (!warn_ok) {
+                        status += " (the WARN lines on/ignored/stray are not 1/1/0)";
+                    } else if (!again_ok) {
+                        status += " (sched_reserve did not run again after the load: " + std::to_string(on.reserves) + "/" +
+                            std::to_string(spl.reserves) + " reserves)";
+                    } else if (!plan_ok) {
+                        status += " (re-planned with the gate on before any 2-sequence batch)";
+                    }
+                }
+                // recorded, not asserted: a split cache against the unified one (another cell layout)
+                char d[64];
+                snprintf(d, sizeof(d), " split vs unified off: max abs diff %g", max_diff(off, spl));
+                status += d;
+            } catch (const std::exception & err) {
+                n_failed++;
+                status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+            }
+            LOG("%s\n", status.c_str());
+        }
+    }
+    test_setenv("LLAMA_ARCHS_N_CTX", nullptr);
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -5819,6 +6134,7 @@ int main(int argc, char ** argv) {
     bool verify_prepare = false;
     bool mtp_h_dev = false;
     bool mtp_incall_overlap = false;
+    bool reserve_one_seq = false;
     bool save_mtp = false;
     bool save_mtp_draft_file = false;
 
@@ -5910,6 +6226,8 @@ int main(int argc, char ** argv) {
             mtp_h_dev = true;
         } else if (strcmp(argv[i], "--mtp-incall-overlap") == 0) {
             mtp_incall_overlap = true;
+        } else if (strcmp(argv[i], "--reserve-one-seq") == 0) {
+            reserve_one_seq = true;
         } else if (strcmp(argv[i], "--ngram-prefetch") == 0) {
             ngram_prefetch = true;
         } else if (strcmp(argv[i], "--mtp") == 0) {
@@ -5960,6 +6278,11 @@ int main(int argc, char ** argv) {
             // the allocator's re-plans are counted from LLAMA_UBATCH_TRACE's lines, read once in a process
             test_setenv("LLAMA_UBATCH_TRACE", "1");
             return test_mtp_replan(arch_filter, seed, stdev, verbosity);
+        }
+        if (reserve_one_seq) {
+            // the allocator's re-plans are counted from LLAMA_UBATCH_TRACE's lines, read once in a process
+            test_setenv("LLAMA_UBATCH_TRACE", "1");
+            return test_reserve_one_seq(arch_filter, seed, stdev, verbosity);
         }
         if (mtp_graph_keep) {
             // the draft's graph builds are counted from LLAMA_UBATCH_TRACE's lines, read once at the first micro-batch

@@ -797,6 +797,10 @@ llama_context::llama_context(
         if (sched_test_replan) {
             LLAMA_LOG_WARN("%s: LLAMA_SCHED_TEST_REPLAN: the first shared-scheduler pass of more than 8 tokens plans it from its own graph over the memory as it is (a test)\n", __func__);
         }
+
+        // LLAMA_RESERVE_ONE_SEQ=1 (TODO #141): plan the shared scheduler from a 1-sequence graph (n_seqs_plan)
+        const char * env_one_seq = getenv("LLAMA_RESERVE_ONE_SEQ");
+        reserve_one_seq = env_one_seq && atoi(env_one_seq) != 0;
     }
 
     // Q771: the micro-batch taper, off unless LLAMA_UBATCH_TAPER sets it (llama_set_ubatch_taper can change it later)
@@ -1259,6 +1263,18 @@ static bool llama_pp_multi_split_only() {
     return on;
 }
 
+// a DeepSeek V4 compressed cache (llama-kv-cache-dsv4.cpp) keeps a stream per sequence even with a unified cache, so its
+// full-memory views span n_seq_max streams while a 1-sequence batch's mask has one: the 1-sequence reserve graph aborts
+// (ggml_lightning_indexer's mask check, deepseek41.cpp's kq_mask check), as a split cache's would
+static bool reserve_one_seq_streams(llm_arch arch) {
+    return arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41;
+}
+
+uint32_t llama_context::n_seqs_plan() const {
+    return reserve_one_seq && cparams.kv_unified && !reserve_one_seq_streams(model.arch) && cparams.n_seq_max > 1 ?
+        1 : cparams.n_seq_max;
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -1276,6 +1292,20 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+    // WARN: library INFO lines do not reach the server's log. Once per context, sched_reserve runs again on every
+    // change of the sampler set
+    if (reserve_one_seq && !reserve_one_seq_logged && n_seqs > 1) {
+        reserve_one_seq_logged = true;
+        if (!cparams.kv_unified) {
+            LLAMA_LOG_WARN("%s: LLAMA_RESERVE_ONE_SEQ ignored: the KV cache is split per sequence (no -kvu)\n", __func__);
+        } else if (reserve_one_seq_streams(model.arch)) {
+            LLAMA_LOG_WARN("%s: LLAMA_RESERVE_ONE_SEQ ignored: this model's compressed cache keeps a stream per sequence\n", __func__);
+        } else {
+            LLAMA_LOG_WARN("%s: LLAMA_RESERVE_ONE_SEQ: the shared scheduler is planned from a 1-sequence %u-token graph, buffers sized for %u sequences\n",
+                    __func__, n_tokens, n_seqs);
+        }
+    }
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1407,7 +1437,14 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                // LLAMA_RESERVE_ONE_SEQ=1 (TODO #141, 2026-11-24): this reserve is the plan every later graph is checked
+                // against. With -np 2 it was a 2 x 32-token graph while every prompt micro-batch is 1 x n_ubatch; on the
+                // rig the first real graph then re-planned (a node on another card), which pinned the KQ mask at that
+                // n_kv and re-planned the scheduler at every 256-cell step of a long read (#138: 154 re-plans, the 27B
+                // read 1.8x slower). Gated, the plan is made from the real prompt shape; the reserves above already sized
+                // the buffers for n_seq_max sequences, and buffers only grow. Unified cache only (n_seqs_plan): a split
+                // cache's full-memory views span every stream while a 1-sequence batch's mask has one
+                gf = graph_reserve(n_tokens, n_seqs_plan(), n_outputs_pp, mctx.get(), model.no_alloc());
         };
 
         if (!gf) {
@@ -1589,7 +1626,8 @@ bool llama_context::memory_update(bool optimize) {
             throw std::runtime_error("failed to initialize memory context");
         }
 
-        const uint32_t n_seqs = cparams.n_seq_max;
+        // LLAMA_RESERVE_ONE_SEQ: the same shape as sched_reserve's plan, else this flips it back to n_seq_max
+        const uint32_t n_seqs = n_seqs_plan();
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
@@ -6140,8 +6178,8 @@ bool llama_context::sched_shared_plan(const llama_ubatch & ubatch, llm_graph_typ
     }
     auto * res = gf_res_plan.get();
 
-    // sched_reserve's prompt batch (graph_reserve)
-    const uint32_t n_seqs     = cparams.n_seq_max;
+    // sched_reserve's prompt batch (graph_reserve), with its plan's sequences (LLAMA_RESERVE_ONE_SEQ)
+    const uint32_t n_seqs     = n_seqs_plan();
     uint32_t       n_tok      = std::min(cparams.n_ctx, cparams.n_ubatch);
     n_tok = ((n_tok + (n_seqs - 1)) / n_seqs) * n_seqs;
     const uint32_t n_outs     = std::min(n_tok, cparams.n_outputs_max);
